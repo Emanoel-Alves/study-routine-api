@@ -690,12 +690,17 @@ describe("local RAG service", () => {
       },
     ]);
 
+    const existingQuestions = [
+      "Qual é a principal diferença entre os modelos ETL e ELT?",
+    ];
     const result = await service.service.generateStudyMaterial(
       "user-1",
       "topic-1",
       ["material-1"],
       "Formas normais",
       "questions",
+      undefined,
+      existingQuestions,
     );
     assert.deepEqual("questions" in result ? result.questions : [], questions);
     const requestedFormat = service.formats[0];
@@ -705,6 +710,15 @@ describe("local RAG service", () => {
     assert.match(
       service.chats[0]?.[0]?.content ?? "",
       /Não copie questões de prova/,
+    );
+    assert.match(
+      service.chats[0]?.[1]?.content ?? "",
+      /não repita nem reformule nenhuma delas/,
+    );
+    assert.ok(
+      service.chats[0]?.[1]?.content.includes(
+        JSON.stringify(existingQuestions),
+      ),
     );
 
     const invalidService = createService({

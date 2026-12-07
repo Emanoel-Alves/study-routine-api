@@ -19,13 +19,17 @@ import {
   UFC_GOVERNANCE_QUESTIONS,
   UFC_GOVERNANCE_QUESTION_SOURCE,
 } from "./ufc-governance-questions.ts";
+import {
+  deduplicateGeneratedQuestions,
+  validQuestionStatuses,
+} from "./questions.ts";
 import type {
   QuestionSource,
   QuestionStatus,
   QuestionStore,
+  StudyQuestion,
   StudyQuestionInput,
 } from "./questions.ts";
-import { validQuestionStatuses } from "./questions.ts";
 import { STUDY_MATRIX } from "./study-matrix.ts";
 import type { UserStore } from "./users.ts";
 import { LocalRagClient, LocalRagError } from "./local-rag-client.ts";
@@ -511,6 +515,54 @@ function generatedQuestionInputs(
     status: "active",
     statusNote: "",
   }));
+}
+
+async function getExistingTopicQuestions(
+  questionStore: QuestionStore,
+  userId: string,
+  topicId: string,
+): Promise<StudyQuestion[]> {
+  return (await questionStore.listQuestions(userId)).filter(
+    (question) => question.topicId === topicId,
+  );
+}
+
+async function createUniqueGeneratedQuestions(
+  questionStore: QuestionStore,
+  userId: string,
+  subjectId: string,
+  topicId: string,
+  value: unknown,
+): Promise<{ questions: StudyQuestion[]; duplicatesSkipped: number }> {
+  const generated = generatedQuestionInputs(
+    topicId,
+    parseLocalQuestions(value),
+  );
+  const existing = await getExistingTopicQuestions(
+    questionStore,
+    userId,
+    topicId,
+  );
+  const unique = deduplicateGeneratedQuestions(generated, existing);
+  return {
+    questions: await questionStore.createQuestions(userId, subjectId, unique),
+    duplicatesSkipped: generated.length - unique.length,
+  };
+}
+
+async function getQuestionStatementsToAvoid(
+  questionStore: QuestionStore,
+  userId: string,
+  topicId: string,
+): Promise<string[]> {
+  const existing = await getExistingTopicQuestions(
+    questionStore,
+    userId,
+    topicId,
+  );
+  return existing
+    .slice(0, 50)
+    .map((question) => question.statement.slice(0, 500));
 }
 
 function getTrustedProxy(value = process.env.TRUST_PROXY): boolean | string[] {
@@ -1015,6 +1067,14 @@ export async function buildApp(options: AppOptions) {
       }
 
       try {
+        const existingQuestionStatements =
+          request.body.mode === "questions"
+            ? await getQuestionStatementsToAvoid(
+                options.questionStore,
+                request.user.sub,
+                topicContext.topic.id,
+              )
+            : undefined;
         const result = await requireLocalRag(options.localRagClient).request<{
           cards?: unknown;
           model?: unknown;
@@ -1027,6 +1087,9 @@ export async function buildApp(options: AppOptions) {
           materialIds: topicContext.materials.map((material) => material.id),
           prompt: request.body.prompt.trim(),
           mode: request.body.mode,
+          ...(existingQuestionStatements
+            ? { existingQuestions: existingQuestionStatements }
+            : {}),
         });
         const sources = parseLocalSources(result.sources, {
           allowEmptyText: true,
@@ -1056,16 +1119,15 @@ export async function buildApp(options: AppOptions) {
               502,
             );
           }
-          const questions = await options.questionStore.createQuestions(
+          const generated = await createUniqueGeneratedQuestions(
+            options.questionStore,
             request.user.sub,
             topicContext.topic.subjectId,
-            generatedQuestionInputs(
-              topicContext.topic.id,
-              parseLocalQuestions(result.questions),
-            ),
+            topicContext.topic.id,
+            result.questions,
           );
           return {
-            questions,
+            ...generated,
             sources,
             ...(model ? { model } : {}),
           };
@@ -1129,6 +1191,14 @@ export async function buildApp(options: AppOptions) {
       };
 
       try {
+        const existingQuestionStatements =
+          request.body.mode === "questions"
+            ? await getQuestionStatementsToAvoid(
+                options.questionStore,
+                request.user.sub,
+                topicContext.topic.id,
+              )
+            : undefined;
         await requireLocalRag(options.localRagClient).stream(
           "/generate/stream",
           {
@@ -1137,6 +1207,9 @@ export async function buildApp(options: AppOptions) {
             materialIds: topicContext.materials.map((material) => material.id),
             prompt: request.body.prompt.trim(),
             mode: request.body.mode,
+            ...(existingQuestionStatements
+              ? { existingQuestions: existingQuestionStatements }
+              : {}),
           },
           () => {
             const responseHeaders: Record<string, string | number | string[]> =
@@ -1261,18 +1334,17 @@ export async function buildApp(options: AppOptions) {
                   502,
                 );
               }
-              const questions = await options.questionStore.createQuestions(
+              const generated = await createUniqueGeneratedQuestions(
+                options.questionStore,
                 request.user.sub,
                 topicContext.topic.subjectId,
-                generatedQuestionInputs(
-                  topicContext.topic.id,
-                  parseLocalQuestions(result.questions),
-                ),
+                topicContext.topic.id,
+                result.questions,
               );
               send({
                 type: "result",
                 result: {
-                  questions,
+                  ...generated,
                   sources,
                   usage,
                   ...(model ? { model } : {}),

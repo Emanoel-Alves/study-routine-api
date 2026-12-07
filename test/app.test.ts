@@ -73,6 +73,18 @@ const generatedQuestions = [
     explanation: "A normalização organiza dados e reduz redundâncias.",
   },
 ];
+const newGeneratedQuestion = {
+  statement: "Qual característica distingue a segunda forma normal?",
+  options: [
+    "A ausência de dependências parciais",
+    "A ausência de atributos multivalorados",
+    "A remoção de todas as chaves",
+    "A eliminação de relacionamentos",
+  ],
+  correctOption: 0,
+  explanation:
+    "A segunda forma normal elimina dependências parciais de atributos não chave.",
+};
 const localRagClient = new LocalRagClient(
   {
     url: "https://local-rag.example",
@@ -97,7 +109,15 @@ const localRagClient = new LocalRagClient(
             }
           : body.mode === "questions"
             ? {
-                questions: generatedQuestions,
+                questions:
+                  Array.isArray(body.existingQuestions) &&
+                  body.existingQuestions.length > 0
+                    ? [
+                        generatedQuestions[0],
+                        generatedQuestions[0],
+                        newGeneratedQuestion,
+                      ]
+                    : generatedQuestions,
                 sources: [{ title: "Anotações anexadas", url: "", text: "" }],
                 usage: {
                   promptTokens: 32,
@@ -843,11 +863,18 @@ describe("study content API", () => {
       );
       const streamedQuestionResult = streamedQuestionEvents[1]?.result as {
         questions: { topicId: string }[];
+        duplicatesSkipped: number;
       };
-      assert.equal(streamedQuestionResult.questions.length, 3);
+      assert.equal(streamedQuestionResult.questions.length, 1);
+      assert.equal(streamedQuestionResult.duplicatesSkipped, 2);
       assert.ok(
         streamedQuestionResult.questions.every(
           (item) => item.topicId === topic.id,
+        ),
+      );
+      assert.ok(
+        (localRagRequests.at(-1)?.body.existingQuestions as string[]).includes(
+          generated.questions[0]?.statement ?? "",
         ),
       );
 

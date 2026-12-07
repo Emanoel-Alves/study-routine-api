@@ -50,6 +50,77 @@ export interface StudyQuestionInput {
   statusNote: string;
 }
 
+const questionStopWords = new Set(
+  "a ao aos as com como da das de do dos e em entre essa esse essas esses esta este estas estes foi foram isso isto ja mais mas na nas no nos num numa o os ou para pela pelas pelo pelos por qual quais quando que quem se sem ser sua suas seu seus sob sobre um uma umas uns via".split(
+    " ",
+  ),
+);
+
+function normalizedQuestionTerms(statement: string): Set<string> {
+  const normalized = statement
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  return new Set(
+    normalized
+      .split(/[^a-z0-9]+/)
+      .filter((term) => term.length > 1 && !questionStopWords.has(term)),
+  );
+}
+
+function areDuplicateQuestionStatements(
+  first: string,
+  second: string,
+): boolean {
+  const normalizedFirst = normalizedQuestionTerms(first);
+  const normalizedSecond = normalizedQuestionTerms(second);
+  const plainFirst = first
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  const plainSecond = second
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  if (plainFirst === plainSecond) return true;
+  if (normalizedFirst.size < 3 || normalizedSecond.size < 3) return false;
+
+  let sharedTerms = 0;
+  for (const term of normalizedFirst) {
+    if (normalizedSecond.has(term)) sharedTerms += 1;
+  }
+  const similarity =
+    (2 * sharedTerms) / (normalizedFirst.size + normalizedSecond.size);
+  return sharedTerms >= 3 && similarity >= 0.65;
+}
+
+export function deduplicateGeneratedQuestions<T extends { statement: string }>(
+  candidates: T[],
+  existingQuestions: readonly Pick<StudyQuestion, "statement">[],
+): T[] {
+  const knownStatements = existingQuestions.map(
+    (question) => question.statement,
+  );
+  const uniqueQuestions: T[] = [];
+
+  for (const candidate of candidates) {
+    if (
+      knownStatements.some((statement) =>
+        areDuplicateQuestionStatements(candidate.statement, statement),
+      )
+    ) {
+      continue;
+    }
+    knownStatements.push(candidate.statement);
+    uniqueQuestions.push(candidate);
+  }
+  return uniqueQuestions;
+}
+
 export interface QuestionStore {
   listQuestions(userId: string): Promise<StudyQuestion[]>;
   createQuestion(
