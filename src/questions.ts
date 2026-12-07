@@ -28,8 +28,15 @@ export interface StudyQuestion {
   source: QuestionSource;
   status: QuestionStatus;
   statusNote: string;
+  attempts: QuestionAttempt[];
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface QuestionAttempt {
+  selectedOption: number;
+  isCorrect: boolean;
+  attemptedAt: Date;
 }
 
 export interface StudyQuestionInput {
@@ -50,6 +57,16 @@ export interface QuestionStore {
     subjectId: string,
     input: StudyQuestionInput,
   ): Promise<StudyQuestion>;
+  createQuestions(
+    userId: string,
+    subjectId: string,
+    inputs: StudyQuestionInput[],
+  ): Promise<StudyQuestion[]>;
+  recordAttempt(
+    userId: string,
+    questionId: string,
+    selectedOption: number,
+  ): Promise<QuestionAttempt | null>;
   updateQuestion(
     userId: string,
     questionId: string,
@@ -63,12 +80,13 @@ export interface QuestionStore {
 
 interface QuestionDocument extends Omit<
   StudyQuestion,
-  "id" | "subjectId" | "topicId"
+  "id" | "subjectId" | "topicId" | "attempts"
 > {
   _id: ObjectId;
   userId: string;
   subjectId: ObjectId;
   topicId: ObjectId;
+  attempts?: QuestionAttempt[];
 }
 
 export class MongoQuestionStore implements QuestionStore {
@@ -112,11 +130,70 @@ export class MongoQuestionStore implements QuestionStore {
       source: input.source,
       status: input.status,
       statusNote: input.statusNote,
+      attempts: [],
       createdAt: new Date(),
       updatedAt: new Date(),
     };
     await this.questions.insertOne(document);
     return toStudyQuestion(document);
+  }
+
+  async createQuestions(
+    userId: string,
+    subjectId: string,
+    inputs: StudyQuestionInput[],
+  ): Promise<StudyQuestion[]> {
+    if (inputs.length === 0) return [];
+    const now = new Date();
+    const documents: QuestionDocument[] = inputs.map((input) => ({
+      _id: new ObjectId(),
+      userId,
+      subjectId: new ObjectId(subjectId),
+      topicId: new ObjectId(input.topicId),
+      statement: input.statement,
+      options: input.options,
+      correctOption: input.correctOption,
+      explanation: input.explanation,
+      source: input.source,
+      status: input.status,
+      statusNote: input.statusNote,
+      attempts: [],
+      createdAt: now,
+      updatedAt: now,
+    }));
+    await this.questions.insertMany(documents, { ordered: true });
+    return documents.map(toStudyQuestion);
+  }
+
+  async recordAttempt(
+    userId: string,
+    questionId: string,
+    selectedOption: number,
+  ): Promise<QuestionAttempt | null> {
+    const id = toObjectId(questionId);
+    if (!id) return null;
+    const question = await this.questions.findOne({ _id: id, userId });
+    if (
+      !question ||
+      question.status !== "active" ||
+      !Number.isInteger(selectedOption) ||
+      selectedOption < 0 ||
+      selectedOption >= question.options.length
+    ) {
+      return null;
+    }
+
+    const attempt: QuestionAttempt = {
+      selectedOption,
+      isCorrect: selectedOption === question.correctOption,
+      attemptedAt: new Date(),
+    };
+    const updated = await this.questions.findOneAndUpdate(
+      { _id: id, userId },
+      { $push: { attempts: attempt } },
+      { returnDocument: "after" },
+    );
+    return updated === null ? null : attempt;
   }
 
   async updateQuestion(
@@ -190,6 +267,7 @@ function toStudyQuestion(document: QuestionDocument): StudyQuestion {
     source: document.source,
     status: document.status,
     statusNote: document.statusNote,
+    attempts: document.attempts ?? [],
     createdAt: document.createdAt,
     updatedAt: document.updatedAt,
   };

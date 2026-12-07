@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { buildApp } from "../src/app.ts";
+import { LocalRagClient } from "../src/local-rag-client.ts";
 import { MemoryContentStore } from "./memory-content-store.ts";
 import { MemoryPlanningStore } from "./memory-planning-store.ts";
 import { MemoryQuestionStore } from "./memory-question-store.ts";
@@ -41,6 +42,156 @@ const users = new MemoryUserStore();
 const content = new MemoryContentStore();
 const planning = new MemoryPlanningStore();
 const questionStore = new MemoryQuestionStore();
+const localRagRequests: { path: string; body: Record<string, unknown> }[] = [];
+const generatedQuestions = [
+  {
+    statement: "Qual princípio limita a atuação da Administração?",
+    options: ["Legalidade", "Publicidade", "Eficiência", "Continuidade"],
+    correctOption: 0,
+    explanation: "A Administração deve atuar conforme a lei.",
+  },
+  {
+    statement: "Qual forma normal exige atomicidade dos valores?",
+    options: [
+      "Primeira forma normal",
+      "Segunda forma normal",
+      "Terceira forma normal",
+      "Forma normal de Boyce-Codd",
+    ],
+    correctOption: 0,
+    explanation: "A primeira forma normal evita valores não atômicos.",
+  },
+  {
+    statement: "Qual é o objetivo principal da normalização?",
+    options: [
+      "Reduzir redundâncias",
+      "Aumentar duplicidade",
+      "Remover chaves",
+      "Eliminar relacionamentos",
+    ],
+    correctOption: 0,
+    explanation: "A normalização organiza dados e reduz redundâncias.",
+  },
+];
+const localRagClient = new LocalRagClient(
+  {
+    url: "https://local-rag.example",
+    secret: "test-local-rag-secret-with-at-least-32-bytes",
+  },
+  async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const body =
+      typeof init?.body === "string"
+        ? (JSON.parse(init.body) as Record<string, unknown>)
+        : {};
+    localRagRequests.push({ path, body });
+
+    if (path === "/generate/stream") {
+      const result =
+        body.mode === "mindmap"
+          ? {
+              mermaidCode: "mindmap\n  root((RAG))\n    Contexto",
+              sources: [{ title: "Anotações anexadas", url: "", text: "" }],
+              usage: { promptTokens: 32, outputTokens: 18, totalTokens: 50 },
+              model: "gemini-3.8-flash",
+            }
+          : body.mode === "questions"
+            ? {
+                questions: generatedQuestions,
+                sources: [{ title: "Anotações anexadas", url: "", text: "" }],
+                usage: {
+                  promptTokens: 32,
+                  outputTokens: 18,
+                  totalTokens: 50,
+                },
+                model: "gemini-3.8-flash",
+              }
+            : {
+                cards: [
+                  {
+                    question: "O que é RAG?",
+                    answer: "Geração aumentada por recuperação.",
+                  },
+                ],
+                sources: [],
+                usage: { promptTokens: 32, outputTokens: 18, totalTokens: 50 },
+              };
+      return new Response(
+        [
+          JSON.stringify({
+            type: "progress",
+            estimatedPromptTokens: 80,
+            estimatedOutputTokens: 12,
+            estimatedTotalTokens: 92,
+          }),
+          JSON.stringify({ type: "result", result }),
+        ].join("\n"),
+        {
+          status: 200,
+          headers: { "content-type": "application/x-ndjson" },
+        },
+      );
+    }
+
+    const result =
+      path === "/search"
+        ? {
+            sources: body.query.includes("sem link")
+              ? [{ title: "Fonte sem link", url: "", text: "Trecho." }]
+              : [
+                  {
+                    title: "Introdução ao RAG",
+                    url: "https://example.com/rag",
+                    text: "RAG combina recuperação de contexto e geração.",
+                  },
+                ],
+          }
+        : path === "/index"
+          ? {
+              indexedChunks: 2,
+              skippedMaterials: 0,
+              failedMaterials: [],
+            }
+          : path === "/chat"
+            ? {
+                answer: "RAG recupera fontes antes de gerar a resposta.",
+                model: "gemini-3.8-flash",
+                sources: [
+                  {
+                    title: "Introdução ao RAG",
+                    url: "https://example.com/rag",
+                    text: "",
+                  },
+                ],
+              }
+            : body.mode === "questions"
+              ? {
+                  questions: generatedQuestions,
+                  sources: [],
+                  model: "gemini-3.8-flash",
+                }
+              : body.mode === "mindmap"
+                ? {
+                    mermaidCode: "mindmap\n  root((RAG))\n    Contexto",
+                    sources: [],
+                    model: "gemini-3.8-flash",
+                  }
+                : {
+                    cards: [
+                      {
+                        question: "O que é RAG?",
+                        answer: "Geração aumentada por recuperação.",
+                      },
+                    ],
+                    sources: [],
+                    model: "gemini-3.8-flash",
+                  };
+    return new Response(JSON.stringify(result), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  },
+);
 const app = await buildApp({
   webOrigin,
   jwtSecret: "a-test-secret-that-is-long-enough-for-hs256",
@@ -60,6 +211,7 @@ const contentApp = await buildApp({
   contentStore: content,
   planningStore: planning,
   questionStore,
+  localRagClient,
 });
 
 describe("API fundamentals", () => {
@@ -384,6 +536,339 @@ describe("study content API", () => {
       method: "GET",
       url: "/api/content",
     });
+
+    it("searches, indexes, and generates topic-scoped study material through the local worker", async () => {
+      const token = await register("rag-owner@example.com");
+      const headers = { authorization: `Bearer ${token}` };
+      const subjectResponse = await contentApp.inject({
+        method: "POST",
+        url: "/api/subjects",
+        headers,
+        payload: { name: "Banco de Dados" },
+      });
+      const subject = subjectResponse.json<{ id: string }>();
+      const topicResponse = await contentApp.inject({
+        method: "POST",
+        url: `/api/subjects/${subject.id}/topics`,
+        headers,
+        payload: { name: "Normalização" },
+      });
+      const topic = topicResponse.json<{ id: string }>();
+
+      const emptyIndexResponse = await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/ai/index`,
+        headers,
+      });
+      assert.equal(emptyIndexResponse.statusCode, 200);
+      assert.deepEqual(localRagRequests.at(-1)?.body.documents, []);
+
+      const manualMaterialResponse = await contentApp.inject({
+        method: "POST",
+        url: `/api/subjects/${subject.id}/materials`,
+        headers,
+        payload: {
+          topicId: topic.id,
+          title: "Decreto anexado",
+          type: "law",
+          url: "https://example.com/decreto.pdf",
+          text: "",
+        },
+      });
+      assert.equal(manualMaterialResponse.statusCode, 201);
+      const manualMaterial = manualMaterialResponse.json<{ id: string }>();
+
+      const searchResponse = await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/ai/search`,
+        headers,
+        payload: { query: "formas normais" },
+      });
+      assert.equal(searchResponse.statusCode, 200);
+      const discovered = searchResponse.json<{
+        sources: { id: string; title: string; url: string }[];
+      }>();
+      assert.equal(discovered.sources.length, 1);
+      assert.equal(discovered.sources[0]?.url, "https://example.com/rag");
+      assert.match(
+        String(localRagRequests.at(-1)?.body.query),
+        /Banco de Dados Normalização formas normais/,
+      );
+      const invalidSearchResponse = await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/ai/search`,
+        headers,
+        payload: { query: "fonte sem link" },
+      });
+      assert.equal(invalidSearchResponse.statusCode, 502);
+
+      await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/ai/search`,
+        headers,
+        payload: { query: "formas normais" },
+      });
+      const savedContent = await contentApp.inject({
+        method: "GET",
+        url: "/api/content",
+        headers,
+      });
+      const materials = savedContent.json<{ materials: { id: string }[] }>()
+        .materials;
+      assert.equal(materials.length, 2);
+      assert.ok(
+        materials.some((material) => material.id === manualMaterial.id),
+      );
+      assert.ok(
+        materials.some((material) => material.id === discovered.sources[0]?.id),
+      );
+
+      const indexResponse = await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/ai/index`,
+        headers,
+      });
+      assert.equal(indexResponse.statusCode, 200);
+      assert.equal(
+        indexResponse.json<{ indexedChunks: number }>().indexedChunks,
+        2,
+      );
+      const indexRequest = localRagRequests.at(-1);
+      assert.equal(indexRequest?.path, "/index");
+      assert.match(String(indexRequest?.body.userId), /^user-/);
+      const indexedDocuments = indexRequest?.body.documents as {
+        materialId: string;
+        url: string;
+        text: string;
+      }[];
+      assert.ok(
+        indexedDocuments.some(
+          (document) => document.materialId === discovered.sources[0]?.id,
+        ),
+      );
+      assert.ok(
+        indexedDocuments.some(
+          (document) =>
+            document.materialId === manualMaterial.id &&
+            document.url === "https://example.com/decreto.pdf" &&
+            document.text === "",
+        ),
+      );
+
+      const requestTimeouts: number[] = [];
+      const originalTimeout = AbortSignal.timeout;
+      AbortSignal.timeout = (milliseconds) => {
+        requestTimeouts.push(milliseconds);
+        return originalTimeout(milliseconds);
+      };
+      try {
+        const chatResponse = await contentApp.inject({
+          method: "POST",
+          url: `/api/topics/${topic.id}/ai/chat`,
+          headers,
+          payload: { question: "Explique normalização." },
+        });
+        assert.equal(chatResponse.statusCode, 200);
+        assert.match(
+          chatResponse.json<{ answer: string }>().answer,
+          /RAG recupera fontes/,
+        );
+        assert.equal(
+          chatResponse.json<{ model: string }>().model,
+          "gemini-3.8-flash",
+        );
+        assert.deepEqual(localRagRequests.at(-1)?.body.materialIds, [
+          manualMaterial.id,
+          discovered.sources[0]?.id,
+        ]);
+      } finally {
+        AbortSignal.timeout = originalTimeout;
+      }
+      assert.deepEqual(requestTimeouts, [660_000]);
+
+      const flashcardsResponse = await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/ai/study-material`,
+        headers,
+        payload: { prompt: "Formas normais", mode: "flashcards" },
+      });
+      assert.equal(flashcardsResponse.statusCode, 200);
+      assert.equal(
+        flashcardsResponse.json<{ cards: unknown[] }>().cards.length,
+        1,
+      );
+      assert.equal(
+        flashcardsResponse.json<{ model: string }>().model,
+        "gemini-3.8-flash",
+      );
+      const mindmapResponse = await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/ai/study-material`,
+        headers,
+        payload: { prompt: "Formas normais", mode: "mindmap" },
+      });
+      assert.equal(mindmapResponse.statusCode, 200);
+      assert.match(
+        mindmapResponse.json<{ mermaidCode: string }>().mermaidCode,
+        /^mindmap/,
+      );
+      const streamedMapResponse = await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/ai/study-material/stream`,
+        headers: { ...headers, origin: webOrigin },
+        payload: { prompt: "Formas normais", mode: "mindmap" },
+      });
+      assert.equal(streamedMapResponse.statusCode, 200);
+      assert.equal(
+        streamedMapResponse.headers["access-control-allow-origin"],
+        webOrigin,
+      );
+      assert.equal(
+        streamedMapResponse.headers["access-control-allow-credentials"],
+        "true",
+      );
+      const streamedMapEvents = streamedMapResponse.body
+        .split("\n")
+        .filter(Boolean)
+        .map((event) => JSON.parse(event) as Record<string, unknown>);
+      assert.deepEqual(
+        streamedMapEvents.map((event) => event.type),
+        ["progress", "result"],
+      );
+      const streamResult = streamedMapEvents[1]?.result as {
+        model: string;
+        sources: { title: string; url: string; text: string }[];
+        usage: {
+          promptTokens: number;
+          outputTokens: number;
+          totalTokens: number;
+        };
+      };
+      assert.equal(streamResult.usage.totalTokens, 50);
+      assert.equal(streamResult.model, "gemini-3.8-flash");
+      assert.deepEqual(streamResult.sources, [
+        { title: "Anotações anexadas", url: "", text: "" },
+      ]);
+
+      const generatedResponse = await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/ai/study-material`,
+        headers,
+        payload: { prompt: "Formas normais", mode: "questions" },
+      });
+      assert.equal(generatedResponse.statusCode, 200);
+      const generated = generatedResponse.json<{
+        questions: {
+          id: string;
+          topicId: string;
+          statement: string;
+          options: string[];
+          correctOption: number;
+          explanation: string;
+          source: { name: string; url: string };
+          attempts: unknown[];
+        }[];
+      }>();
+      assert.equal(generated.questions.length, 3);
+      assert.ok(generated.questions.every((item) => item.topicId === topic.id));
+      assert.ok(
+        generated.questions.every(
+          (item) =>
+            item.source.name === "Gerada pela IA" &&
+            item.source.url === "" &&
+            item.attempts.length === 0,
+        ),
+      );
+
+      const attemptResponse = await contentApp.inject({
+        method: "POST",
+        url: `/api/questions/${generated.questions[0]?.id}/attempts`,
+        headers,
+        payload: { selectedOption: 1 },
+      });
+      assert.equal(attemptResponse.statusCode, 200);
+      assert.equal(
+        attemptResponse.json<{ isCorrect: boolean }>().isCorrect,
+        false,
+      );
+      const listedQuestions = await contentApp.inject({
+        method: "GET",
+        url: "/api/questions",
+        headers,
+      });
+      const persistedGenerated = listedQuestions
+        .json<{ id: string; attempts: { selectedOption: number }[] }[]>()
+        .find((item) => item.id === generated.questions[0]?.id);
+      assert.equal(persistedGenerated?.attempts[0]?.selectedOption, 1);
+
+      const editableQuestion = generated.questions[1];
+      assert.ok(editableQuestion);
+      const editedGeneratedQuestion = await contentApp.inject({
+        method: "PATCH",
+        url: `/api/questions/${editableQuestion.id}`,
+        headers,
+        payload: {
+          topicId: editableQuestion.topicId,
+          statement: editableQuestion.statement,
+          options: editableQuestion.options,
+          correctOption: editableQuestion.correctOption,
+          explanation: editableQuestion.explanation,
+          source: {
+            name: "Gerada pela IA",
+            url: "",
+            exam: "",
+            board: "",
+            role: "",
+            year: null,
+            number: "",
+          },
+        },
+      });
+      assert.equal(editedGeneratedQuestion.statusCode, 200);
+
+      const streamedQuestions = await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/ai/study-material/stream`,
+        headers: { ...headers, origin: webOrigin },
+        payload: { prompt: "Formas normais", mode: "questions" },
+      });
+      const streamedQuestionEvents = streamedQuestions.body
+        .split("\n")
+        .filter(Boolean)
+        .map((event) => JSON.parse(event) as Record<string, unknown>);
+      assert.equal(streamedQuestions.statusCode, 200);
+      assert.deepEqual(
+        streamedQuestionEvents.map((event) => event.type),
+        ["progress", "result"],
+      );
+      const streamedQuestionResult = streamedQuestionEvents[1]?.result as {
+        questions: { topicId: string }[];
+      };
+      assert.equal(streamedQuestionResult.questions.length, 3);
+      assert.ok(
+        streamedQuestionResult.questions.every(
+          (item) => item.topicId === topic.id,
+        ),
+      );
+
+      const otherToken = await register("rag-other-owner@example.com");
+      const requestCount = localRagRequests.length;
+      const forbiddenTopic = await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/ai/chat`,
+        headers: { authorization: `Bearer ${otherToken}` },
+        payload: { question: "Pergunta de outro usuário." },
+      });
+      assert.equal(forbiddenTopic.statusCode, 404);
+      const forbiddenAttempt = await contentApp.inject({
+        method: "POST",
+        url: `/api/questions/${generated.questions[0]?.id}/attempts`,
+        headers: { authorization: `Bearer ${otherToken}` },
+        payload: { selectedOption: 0 },
+      });
+      assert.equal(forbiddenAttempt.statusCode, 404);
+      assert.equal(localRagRequests.length, requestCount);
+    });
     assert.equal(unauthenticated.statusCode, 401);
 
     const ownerToken = await register("content-owner@example.com");
@@ -500,6 +985,19 @@ describe("study content API", () => {
       },
     });
     assert.equal(invalidQuestion.statusCode, 400);
+    const missingSourceUrl = await contentApp.inject({
+      method: "POST",
+      url: "/api/questions",
+      headers: ownerHeaders,
+      payload: {
+        topicId: topic.id,
+        statement: "Questão manual sem link de fonte",
+        options: ["A", "B"],
+        correctOption: 1,
+        source: { name: "Fonte manual", url: "" },
+      },
+    });
+    assert.equal(missingSourceUrl.statusCode, 400);
 
     const updatedQuestion = await contentApp.inject({
       method: "PATCH",

@@ -156,6 +156,51 @@ export class MemoryContentStore implements ContentStore {
       userId,
       subjectId,
       ...input,
+      origin: "user",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    this.materials.set(material.id, material);
+    return stripOwner(material);
+  }
+
+  async upsertWebMaterial(
+    userId: string,
+    subjectId: string,
+    topicId: string,
+    input: Omit<MaterialInput, "topicId">,
+  ): Promise<Material | null> {
+    const subject = this.subjects.get(subjectId);
+    const topic = this.topics.get(topicId);
+    if (
+      !subject ||
+      subject.userId !== userId ||
+      !topic ||
+      topic.userId !== userId ||
+      topic.subjectId !== subjectId
+    ) {
+      return null;
+    }
+
+    const existing = [...this.materials.values()].find(
+      (material) =>
+        material.userId === userId &&
+        material.topicId === topicId &&
+        material.url === input.url &&
+        material.origin === "web",
+    );
+    if (existing) {
+      Object.assign(existing, input, { updatedAt: new Date() });
+      return stripOwner(existing);
+    }
+
+    const material: Owned<Material> = {
+      id: this.id(),
+      userId,
+      subjectId,
+      topicId,
+      ...input,
+      origin: "web",
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -180,7 +225,7 @@ export class MemoryContentStore implements ContentStore {
         return null;
       }
     }
-    Object.assign(material, input, { updatedAt: new Date() });
+    Object.assign(material, input, { origin: "user", updatedAt: new Date() });
     return stripOwner(material);
   }
 

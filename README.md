@@ -53,13 +53,39 @@ Os estados de tópico são `not_started`, `in_progress`, `studied` e `review_pen
 
 As sessões cronometradas podem enviar `durationSeconds`, preservando a duração medida; sessões manuais usam `durationMinutes`. Sessões de estudo colocam tópicos não concluídos em `in_progress`; o cliente também atualiza o estado ao iniciar o cronômetro. Marcar um tópico como `studied` agenda a revisão para sete dias depois; a leitura de `/api/planning` o move automaticamente para `review_pending` quando vence. Tópicos concluídos permanecem visíveis no dia em que estavam programados, sem contar na carga de estudo futura. Registrar uma sessão de revisão marca o tópico como `studied` e agenda o próximo lembrete. O resumo semanal soma segundos e exibe apenas minutos completos, sem arredondar cada sessão curta para cima. Sessões antigas, sem `durationSeconds`, continuam sendo lidas como minutos inteiros.
 
+## Assistente de estudos com RAG local e geração configurável
+
+O chat, a indexação vetorial, os flashcards, os mapas mentais e a geração de
+questões objetivas são encaminhados
+ao worker em `local-rag/`, que roda no computador do usuário com LanceDB e
+Ollama para embeddings. Por padrão, o Ollama também gera as respostas; ao
+configurar `GEMINI_API_KEY` no `.env` local do worker, Gemini gera as respostas,
+flashcards, mapas mentais e questões, mantendo busca vetorial e embeddings locais. A API
+continua no Render para autenticação, autorização, conteúdo e persistência dos
+materiais encontrados. O worker guarda trechos curtos dos resultados de busca,
+textos/anotações e texto extraído de links HTML/PDF; os arquivos originais são
+baixados temporariamente para extração e não ficam armazenados.
+
+Configure `LOCAL_RAG_URL` e `LOCAL_RAG_SECRET` no ambiente da API. Em
+desenvolvimento, a URL do worker é `http://127.0.0.1:3001`; para o Render, use a
+URL HTTPS de um túnel apontando apenas para essa porta. O segredo não deve ser
+incluído no frontend nem versionado. A chave do Gemini, se usada, deve ficar
+somente no `.env` local ignorado pelo Git dentro de `local-rag/`, nunca na API do
+Render ou no frontend. O plano gratuito do Gemini pode usar os dados enviados
+para melhorar produtos; não o use com conteúdo sensível e confira os termos e
+limites vigentes. Veja [local-rag/README.md](./local-rag/README.md) para
+instalação do worker, configuração de embeddings locais, Gemini e túnel.
+
+O worker offline faz as rotas de IA responderem `503`; a máquina e o túnel
+precisam permanecer ligados para usar esses recursos.
+
 ## Planejamentos
 
 `GET /api/planning/plans`, `POST /api/planning/plans` e `PATCH /api/planning/plans/:planId/activate` permitem listar, criar e selecionar perfis de planejamento. Cada perfil mantém nome, disponibilidade, data-alvo e ajustes manuais independentes; criar um perfil o ativa e usa os dias e minutos padrão. A primeira leitura converte as preferências legadas da conta para o perfil `default` sem apagá-las, e os ajustes antigos desse perfil continuam disponíveis. O conteúdo, o estado/progresso dos tópicos e o histórico de sessões permanecem compartilhados entre os perfis.
 
 ## Banco de questões
 
-`GET /api/questions`, `POST /api/questions`, `PATCH /api/questions/:questionId` e `DELETE /api/questions/:questionId` mantêm questões vinculadas a tópicos da conta autenticada. Cada registro guarda enunciado, alternativas, índice do gabarito, explicação, banca, concurso, cargo, ano, número, link da fonte e situação (`active`, `annulled` ou `outdated`). O endpoint exige uma URL HTTP(S) de fonte e valida a quantidade de alternativas e o gabarito. Remover uma disciplina ou tópico remove também as questões associadas.
+`GET /api/questions`, `POST /api/questions`, `PATCH /api/questions/:questionId` e `DELETE /api/questions/:questionId` mantêm questões vinculadas a tópicos da conta autenticada. Cada registro guarda enunciado, alternativas, índice do gabarito, explicação, banca, concurso, cargo, ano, número, fonte e situação (`active`, `annulled` ou `outdated`). Questões com fonte externa exigem uma URL HTTP(S); as geradas pelo assistente usam a fonte `Gerada pela IA` sem link. `POST /api/questions/:questionId/attempts` registra a alternativa escolhida, se estava correta e a data da resposta, preservando o histórico para futuras análises de desempenho. Remover uma disciplina ou tópico remove também as questões associadas.
 
 O armazenamento não importa conteúdo de plataformas externas. Cadastre questões cujo uso seja autorizado ou resumos próprios e preserve o link para a fonte original; não automatize extração nem redistribua conteúdo protegido.
 

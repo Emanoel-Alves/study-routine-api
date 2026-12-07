@@ -3,6 +3,7 @@ import { buildApp } from "./app.ts";
 import { MongoContentStore } from "./content.ts";
 import { MongoPlanningStore } from "./planning.ts";
 import { MongoQuestionStore } from "./questions.ts";
+import { LocalRagClient } from "./local-rag-client.ts";
 import { MongoUserStore } from "./users.ts";
 
 const port = Number(process.env.PORT ?? 3000);
@@ -53,6 +54,10 @@ try {
     contentStore: content,
     planningStore: planning,
     questionStore: questions,
+    localRagClient: new LocalRagClient({
+      url: process.env.LOCAL_RAG_URL,
+      secret: process.env.LOCAL_RAG_SECRET,
+    }),
   });
   app.addHook("onClose", async () => mongo.close());
   await app.listen({ port, host });

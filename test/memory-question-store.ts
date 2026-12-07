@@ -1,4 +1,5 @@
 import type {
+  QuestionAttempt,
   QuestionStore,
   StudyQuestion,
   StudyQuestionInput,
@@ -29,11 +30,60 @@ export class MemoryQuestionStore implements QuestionStore {
       id: this.id(),
       userId,
       subjectId,
+      attempts: [],
       createdAt: now,
       updatedAt: now,
     };
     this.questions.set(question.id, question);
     return stripOwner(question);
+  }
+
+  async createQuestions(
+    userId: string,
+    subjectId: string,
+    inputs: StudyQuestionInput[],
+  ): Promise<StudyQuestion[]> {
+    const now = new Date();
+    return inputs.map((input) => {
+      const question: OwnedQuestion = {
+        ...input,
+        source: { ...input.source },
+        options: [...input.options],
+        id: this.id(),
+        userId,
+        subjectId,
+        attempts: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.questions.set(question.id, question);
+      return stripOwner(question);
+    });
+  }
+
+  async recordAttempt(
+    userId: string,
+    questionId: string,
+    selectedOption: number,
+  ): Promise<QuestionAttempt | null> {
+    const question = this.questions.get(questionId);
+    if (
+      !question ||
+      question.userId !== userId ||
+      question.status !== "active" ||
+      !Number.isInteger(selectedOption) ||
+      selectedOption < 0 ||
+      selectedOption >= question.options.length
+    ) {
+      return null;
+    }
+    const attempt: QuestionAttempt = {
+      selectedOption,
+      isCorrect: selectedOption === question.correctOption,
+      attemptedAt: new Date(),
+    };
+    question.attempts.push(attempt);
+    return attempt;
   }
 
   async updateQuestion(
@@ -87,5 +137,8 @@ export class MemoryQuestionStore implements QuestionStore {
 function stripOwner(question: OwnedQuestion): StudyQuestion {
   const { userId, ...publicQuestion } = question;
   void userId;
-  return publicQuestion;
+  return {
+    ...publicQuestion,
+    attempts: publicQuestion.attempts.map((attempt) => ({ ...attempt })),
+  };
 }
