@@ -4,7 +4,7 @@ export type StudyStatus =
   "not_started" | "in_progress" | "studied" | "review_pending";
 
 export type MaterialType =
-  "video" | "book" | "article" | "questions" | "document" | "other";
+  "video" | "law" | "book" | "article" | "questions" | "document" | "other";
 
 export interface Subject {
   id: string;
@@ -39,6 +39,9 @@ export interface Material {
   type: MaterialType;
   url: string;
   text: string;
+  professor: string;
+  thumbnailUrl: string;
+  origin?: "user" | "web";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -68,6 +71,8 @@ export interface MaterialInput {
   type: MaterialType;
   url: string;
   text: string;
+  professor: string;
+  thumbnailUrl: string;
 }
 
 export interface ContentStore {
@@ -104,6 +109,12 @@ export interface ContentStore {
     userId: string,
     subjectId: string,
     input: MaterialInput,
+  ): Promise<Material | null>;
+  upsertWebMaterial(
+    userId: string,
+    subjectId: string,
+    topicId: string,
+    input: Omit<MaterialInput, "topicId">,
   ): Promise<Material | null>;
   updateMaterial(
     userId: string,
@@ -149,6 +160,9 @@ interface MaterialDocument {
   type: MaterialType;
   url: string;
   text: string;
+  professor?: string;
+  thumbnailUrl?: string;
+  origin?: "user" | "web";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -358,11 +372,62 @@ export class MongoContentStore implements ContentStore {
       type: input.type,
       url: input.url,
       text: input.text,
+      professor: input.professor,
+      thumbnailUrl: input.thumbnailUrl,
+      origin: "user",
       createdAt: now,
       updatedAt: now,
     };
     await this.materials.insertOne(document);
     return toMaterial(document);
+  }
+
+  async upsertWebMaterial(
+    userId: string,
+    subjectId: string,
+    topicId: string,
+    input: Omit<MaterialInput, "topicId">,
+  ): Promise<Material | null> {
+    const parentId = objectId(subjectId);
+    const topicObjectId = objectId(topicId);
+    if (
+      !parentId ||
+      !topicObjectId ||
+      !(await this.subjects.findOne({ _id: parentId, userId })) ||
+      !(await this.topics.findOne({
+        _id: topicObjectId,
+        subjectId: parentId,
+        userId,
+      }))
+    ) {
+      return null;
+    }
+
+    const now = new Date();
+    const result = await this.materials.findOneAndUpdate(
+      { userId, topicId: topicObjectId, url: input.url, origin: "web" },
+      {
+        $set: {
+          title: input.title,
+          type: input.type,
+          text: input.text,
+          updatedAt: now,
+        },
+        $setOnInsert: {
+          _id: new ObjectId(),
+          userId,
+          subjectId: parentId,
+          topicId: topicObjectId,
+          url: input.url,
+          professor: "",
+          thumbnailUrl: "",
+          origin: "web",
+          createdAt: now,
+        },
+      },
+      { returnDocument: "after", upsert: true },
+    );
+    return result === null ? null : toMaterial(result);
   }
 
   async updateMaterial(
@@ -401,6 +466,9 @@ export class MongoContentStore implements ContentStore {
           type: input.type,
           url: input.url,
           text: input.text,
+          professor: input.professor,
+          thumbnailUrl: input.thumbnailUrl,
+          origin: "user",
           updatedAt: new Date(),
         },
       },
@@ -459,6 +527,9 @@ function toMaterial(document: MaterialDocument): Material {
     type: document.type,
     url: document.url,
     text: document.text,
+    professor: document.professor ?? "",
+    thumbnailUrl: document.thumbnailUrl ?? "",
+    origin: document.origin ?? "user",
     createdAt: document.createdAt,
     updatedAt: document.updatedAt,
   };

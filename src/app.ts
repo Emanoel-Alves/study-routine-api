@@ -6,6 +6,7 @@ import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type {
   ContentStore,
+  Material,
   MaterialInput,
   MaterialType,
   StudyStatus,
@@ -27,6 +28,10 @@ import type {
 import { validQuestionStatuses } from "./questions.ts";
 import { STUDY_MATRIX } from "./study-matrix.ts";
 import type { UserStore } from "./users.ts";
+import { LocalRagClient, LocalRagError } from "./local-rag-client.ts";
+
+const localRagChatTimeoutMs = 660_000;
+const generatedQuestionSourceName = "Gerada pela IA";
 
 interface AppOptions {
   webOrigin?: string;
@@ -37,6 +42,7 @@ interface AppOptions {
   contentStore: ContentStore;
   planningStore: PlanningStore;
   questionStore: QuestionStore;
+  localRagClient?: LocalRagClient;
   authRateLimitMax?: number;
   trustProxy?: boolean | string | string[];
 }
@@ -84,6 +90,25 @@ interface MaterialBody {
   type: MaterialType;
   url?: string;
   text?: string;
+  professor?: string;
+  thumbnailUrl?: string;
+}
+
+interface AiSearchBody {
+  query: string;
+}
+
+interface AiQuestionBody {
+  question: string;
+}
+
+interface AiGenerationBody {
+  prompt: string;
+  mode: "flashcards" | "mindmap" | "questions";
+}
+
+interface QuestionAttemptBody {
+  selectedOption: number;
 }
 
 interface PreferencesBody {
@@ -195,6 +220,7 @@ const studyStatuses = [
 ] as const;
 const materialTypes = [
   "video",
+  "law",
   "book",
   "article",
   "questions",
@@ -263,6 +289,228 @@ async function requireAuthentication(
   } catch {
     return reply.code(401).send({ error: "Autenticação necessária." });
   }
+}
+
+function requireLocalRag(client?: LocalRagClient): LocalRagClient {
+  if (!client) {
+    throw new LocalRagError("O serviço local de IA não está configurado.", 503);
+  }
+  return client;
+}
+
+async function getOwnedTopicContext(
+  store: ContentStore,
+  userId: string,
+  topicId: string,
+) {
+  const content = await store.listContent(userId);
+  const topic = content.topics.find((item) => item.id === topicId);
+  if (!topic) return null;
+  const subject = content.subjects.find((item) => item.id === topic.subjectId);
+  if (!subject) return null;
+  return {
+    topic,
+    subject,
+    materials: content.materials.filter(
+      (material) => material.topicId === topicId,
+    ),
+  };
+}
+
+function parseLocalSources(
+  value: unknown,
+  options: { allowEmptyText?: boolean; allowEmptyUrl?: boolean } = {},
+): { title: string; url: string; text: string }[] {
+  if (!Array.isArray(value) || value.length > 20) {
+    throw new LocalRagError(
+      "O serviço local de IA retornou fontes inválidas.",
+      502,
+    );
+  }
+  return value.map((source: unknown) => {
+    if (
+      typeof source !== "object" ||
+      source === null ||
+      !("title" in source) ||
+      !("url" in source) ||
+      !("text" in source) ||
+      typeof source.title !== "string" ||
+      source.title.length === 0 ||
+      source.title.length > 200 ||
+      typeof source.url !== "string" ||
+      source.url.length > 2048 ||
+      (source.url.length === 0
+        ? !options.allowEmptyUrl
+        : !validHttpUrl(source.url)) ||
+      typeof source.text !== "string" ||
+      source.text.length > 20_000 ||
+      (!options.allowEmptyText && source.text.trim().length === 0)
+    ) {
+      throw new LocalRagError(
+        "O serviço local de IA retornou uma fonte inválida.",
+        502,
+      );
+    }
+    return {
+      title: source.title.trim(),
+      url: source.url,
+      text: source.text.trim(),
+    };
+  });
+}
+
+function parseLocalTokenUsage(value: unknown): {
+  promptTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+} {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    !("promptTokens" in value) ||
+    !("outputTokens" in value) ||
+    !("totalTokens" in value) ||
+    typeof value.promptTokens !== "number" ||
+    typeof value.outputTokens !== "number" ||
+    typeof value.totalTokens !== "number" ||
+    !Number.isInteger(value.promptTokens) ||
+    !Number.isInteger(value.outputTokens) ||
+    !Number.isInteger(value.totalTokens) ||
+    value.promptTokens < 0 ||
+    value.outputTokens < 0 ||
+    value.totalTokens !== value.promptTokens + value.outputTokens
+  ) {
+    throw new LocalRagError(
+      "O serviço local de IA retornou uma contagem de tokens inválida.",
+      502,
+    );
+  }
+  return {
+    promptTokens: value.promptTokens,
+    outputTokens: value.outputTokens,
+    totalTokens: value.totalTokens,
+  };
+}
+
+function parseLocalModelName(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "string" ||
+    value.trim().length === 0 ||
+    value.length > 100
+  ) {
+    throw new LocalRagError(
+      "O serviço local de IA retornou um modelo inválido.",
+      502,
+    );
+  }
+  return value.trim();
+}
+
+function parseLocalCards(
+  value: unknown,
+): { question: string; answer: string }[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 8) {
+    throw new LocalRagError(
+      "O serviço local de IA retornou flashcards inválidos.",
+      502,
+    );
+  }
+  return value.map((card: unknown) => {
+    if (
+      typeof card !== "object" ||
+      card === null ||
+      !("question" in card) ||
+      !("answer" in card) ||
+      typeof card.question !== "string" ||
+      typeof card.answer !== "string" ||
+      card.question.trim().length === 0 ||
+      card.answer.trim().length === 0
+    ) {
+      throw new LocalRagError(
+        "O serviço local de IA retornou um flashcard inválido.",
+        502,
+      );
+    }
+    return { question: card.question.trim(), answer: card.answer.trim() };
+  });
+}
+
+function parseLocalQuestions(value: unknown): {
+  statement: string;
+  options: string[];
+  correctOption: number;
+  explanation: string;
+}[] {
+  if (!Array.isArray(value) || value.length < 3 || value.length > 8) {
+    throw new LocalRagError(
+      "O serviço local de IA retornou questões inválidas.",
+      502,
+    );
+  }
+  return value.map((question: unknown) => {
+    if (
+      typeof question !== "object" ||
+      question === null ||
+      !("statement" in question) ||
+      typeof question.statement !== "string" ||
+      question.statement.trim().length < 10 ||
+      question.statement.trim().length > 20_000 ||
+      !("options" in question) ||
+      !Array.isArray(question.options) ||
+      question.options.length !== 4 ||
+      !question.options.every(
+        (option: unknown) =>
+          typeof option === "string" &&
+          option.trim().length > 0 &&
+          option.trim().length <= 2_000,
+      ) ||
+      new Set(
+        question.options.map((option: string) => normalizeText(option.trim())),
+      ).size !== question.options.length ||
+      !("correctOption" in question) ||
+      typeof question.correctOption !== "number" ||
+      !Number.isInteger(question.correctOption) ||
+      question.correctOption < 0 ||
+      question.correctOption >= question.options.length ||
+      !("explanation" in question) ||
+      typeof question.explanation !== "string" ||
+      question.explanation.trim().length === 0 ||
+      question.explanation.trim().length > 10_000
+    ) {
+      throw new LocalRagError(
+        "O serviço local de IA retornou uma questão inválida.",
+        502,
+      );
+    }
+    return {
+      statement: question.statement.trim(),
+      options: question.options.map((option: string) => option.trim()),
+      correctOption: question.correctOption,
+      explanation: question.explanation.trim(),
+    };
+  });
+}
+
+function generatedQuestionInputs(
+  topicId: string,
+  questions: ReturnType<typeof parseLocalQuestions>,
+): StudyQuestionInput[] {
+  return questions.map((question) => ({
+    topicId,
+    ...question,
+    source: {
+      name: generatedQuestionSourceName,
+      url: "",
+      exam: "",
+      board: "",
+      role: "",
+      year: null,
+      number: "",
+    },
+    status: "active",
+    statusNote: "",
+  }));
 }
 
 function getTrustedProxy(value = process.env.TRUST_PROXY): boolean | string[] {
@@ -508,10 +756,607 @@ export async function buildApp(options: AppOptions) {
     async (request) => options.contentStore.listContent(request.user.sub),
   );
 
+  app.post<{ Params: { topicId: string }; Body: AiSearchBody }>(
+    "/api/topics/:topicId/ai/search",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        params: topicParamsSchema,
+        body: {
+          type: "object",
+          additionalProperties: false,
+          required: ["query"],
+          properties: {
+            query: { type: "string", minLength: 2, maxLength: 500 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const topicContext = await getOwnedTopicContext(
+        options.contentStore,
+        request.user.sub,
+        request.params.topicId,
+      );
+      if (!topicContext) {
+        return reply.code(404).send({ error: "Tópico não encontrado." });
+      }
+
+      const query = request.body.query.trim();
+      if (!query) {
+        return reply.code(400).send({ error: "Informe o assunto da busca." });
+      }
+
+      try {
+        const result = await requireLocalRag(options.localRagClient).request<{
+          sources: unknown;
+        }>("/search", {
+          query: `${topicContext.subject.name} ${topicContext.topic.name} ${query}`,
+        });
+        const sources = parseLocalSources(result.sources);
+        const materials = await Promise.all(
+          sources.map((source) =>
+            options.contentStore.upsertWebMaterial(
+              request.user.sub,
+              topicContext.subject.id,
+              topicContext.topic.id,
+              {
+                title: source.title,
+                type: "article",
+                url: source.url,
+                text: source.text,
+                professor: "",
+                thumbnailUrl: "",
+              },
+            ),
+          ),
+        );
+        const savedMaterials = materials.filter(
+          (material): material is Material => material !== null,
+        );
+        if (savedMaterials.length !== sources.length) {
+          return reply.code(409).send({
+            error:
+              "O tópico mudou durante a busca. Atualize o conteúdo e tente novamente.",
+          });
+        }
+        return {
+          sources: savedMaterials.map((material) => ({
+            id: material.id,
+            title: material.title,
+            url: material.url,
+          })),
+        };
+      } catch (error) {
+        if (error instanceof LocalRagError) {
+          request.log.warn(
+            { err: error },
+            "Falha na busca local de materiais.",
+          );
+          return reply.code(error.statusCode).send({ error: error.message });
+        }
+        throw error;
+      }
+    },
+  );
+
+  app.post<{ Params: { topicId: string } }>(
+    "/api/topics/:topicId/ai/index",
+    {
+      preHandler: requireAuthentication,
+      schema: { params: topicParamsSchema },
+    },
+    async (request, reply) => {
+      const topicContext = await getOwnedTopicContext(
+        options.contentStore,
+        request.user.sub,
+        request.params.topicId,
+      );
+      if (!topicContext) {
+        return reply.code(404).send({ error: "Tópico não encontrado." });
+      }
+      const documents = topicContext.materials
+        .filter((material) => material.url || material.text)
+        .map((material) => ({
+          materialId: material.id,
+          title: material.title,
+          url: material.url,
+          text: material.text,
+        }));
+
+      try {
+        const result = await requireLocalRag(options.localRagClient).request<{
+          indexedChunks: number;
+          skippedMaterials: number;
+          failedMaterials: { title: string; source: string; reason: string }[];
+        }>("/index", {
+          userId: request.user.sub,
+          topicId: topicContext.topic.id,
+          documents,
+        });
+        if (
+          !Number.isInteger(result.indexedChunks) ||
+          result.indexedChunks < 0 ||
+          !Number.isInteger(result.skippedMaterials) ||
+          result.skippedMaterials < 0 ||
+          !Array.isArray(result.failedMaterials) ||
+          result.failedMaterials.length > 100 ||
+          result.failedMaterials.some(
+            (failure) =>
+              typeof failure !== "object" ||
+              failure === null ||
+              typeof failure.title !== "string" ||
+              failure.title.length > 200 ||
+              typeof failure.source !== "string" ||
+              failure.source.length > 200 ||
+              typeof failure.reason !== "string" ||
+              failure.reason.length > 300,
+          )
+        ) {
+          throw new LocalRagError(
+            "O serviço local de IA retornou um resultado de indexação inválido.",
+            502,
+          );
+        }
+        return result;
+      } catch (error) {
+        if (error instanceof LocalRagError) {
+          request.log.warn(
+            { err: error },
+            "Falha ao indexar materiais locais.",
+          );
+          return reply.code(error.statusCode).send({ error: error.message });
+        }
+        throw error;
+      }
+    },
+  );
+
+  app.post<{
+    Params: { topicId: string };
+    Body: AiQuestionBody;
+  }>(
+    "/api/topics/:topicId/ai/chat",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        params: topicParamsSchema,
+        body: {
+          type: "object",
+          additionalProperties: false,
+          required: ["question"],
+          properties: {
+            question: { type: "string", minLength: 2, maxLength: 4000 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const topicContext = await getOwnedTopicContext(
+        options.contentStore,
+        request.user.sub,
+        request.params.topicId,
+      );
+      if (!topicContext) {
+        return reply.code(404).send({ error: "Tópico não encontrado." });
+      }
+
+      try {
+        const result = await requireLocalRag(options.localRagClient).request<{
+          answer: unknown;
+          model?: unknown;
+          sources: unknown;
+        }>(
+          "/chat",
+          {
+            userId: request.user.sub,
+            topicId: topicContext.topic.id,
+            materialIds: topicContext.materials.map((material) => material.id),
+            question: request.body.question.trim(),
+          },
+          localRagChatTimeoutMs,
+        );
+        if (typeof result.answer !== "string" || !result.answer.trim()) {
+          throw new LocalRagError(
+            "O serviço local de IA retornou uma resposta inválida.",
+            502,
+          );
+        }
+        const model = parseLocalModelName(result.model);
+        return {
+          answer: result.answer,
+          sources: parseLocalSources(result.sources, {
+            allowEmptyText: true,
+            allowEmptyUrl: true,
+          }),
+          ...(model ? { model } : {}),
+        };
+      } catch (error) {
+        if (error instanceof LocalRagError) {
+          request.log.warn({ err: error }, "Falha no chat local.");
+          return reply.code(error.statusCode).send({ error: error.message });
+        }
+        throw error;
+      }
+    },
+  );
+
+  app.post<{
+    Params: { topicId: string };
+    Body: AiGenerationBody;
+  }>(
+    "/api/topics/:topicId/ai/study-material",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        params: topicParamsSchema,
+        body: {
+          type: "object",
+          additionalProperties: false,
+          required: ["prompt", "mode"],
+          properties: {
+            prompt: { type: "string", minLength: 1, maxLength: 1000 },
+            mode: {
+              type: "string",
+              enum: ["flashcards", "mindmap", "questions"],
+            },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const topicContext = await getOwnedTopicContext(
+        options.contentStore,
+        request.user.sub,
+        request.params.topicId,
+      );
+      if (!topicContext) {
+        return reply.code(404).send({ error: "Tópico não encontrado." });
+      }
+
+      try {
+        const result = await requireLocalRag(options.localRagClient).request<{
+          cards?: unknown;
+          model?: unknown;
+          mermaidCode?: unknown;
+          questions?: unknown;
+          sources: unknown;
+        }>("/generate", {
+          userId: request.user.sub,
+          topicId: topicContext.topic.id,
+          materialIds: topicContext.materials.map((material) => material.id),
+          prompt: request.body.prompt.trim(),
+          mode: request.body.mode,
+        });
+        const sources = parseLocalSources(result.sources, {
+          allowEmptyText: true,
+          allowEmptyUrl: true,
+        });
+        const model = parseLocalModelName(result.model);
+        if (request.body.mode === "mindmap") {
+          if (
+            typeof result.mermaidCode !== "string" ||
+            !/^mindmap(?:\s|$)/i.test(result.mermaidCode.trim())
+          ) {
+            throw new LocalRagError(
+              "O serviço local de IA retornou um mapa mental inválido.",
+              502,
+            );
+          }
+          return {
+            mermaidCode: result.mermaidCode,
+            sources,
+            ...(model ? { model } : {}),
+          };
+        }
+        if (request.body.mode === "questions") {
+          if (!("questions" in result)) {
+            throw new LocalRagError(
+              "O serviço local de IA retornou questões inválidas.",
+              502,
+            );
+          }
+          const questions = await options.questionStore.createQuestions(
+            request.user.sub,
+            topicContext.topic.subjectId,
+            generatedQuestionInputs(
+              topicContext.topic.id,
+              parseLocalQuestions(result.questions),
+            ),
+          );
+          return {
+            questions,
+            sources,
+            ...(model ? { model } : {}),
+          };
+        }
+        return {
+          cards: parseLocalCards(result.cards),
+          sources,
+          ...(model ? { model } : {}),
+        };
+      } catch (error) {
+        if (error instanceof LocalRagError) {
+          request.log.warn(
+            { err: error },
+            "Falha ao gerar material de estudo.",
+          );
+          return reply.code(error.statusCode).send({ error: error.message });
+        }
+        throw error;
+      }
+    },
+  );
+
+  app.post<{
+    Params: { topicId: string };
+    Body: AiGenerationBody;
+  }>(
+    "/api/topics/:topicId/ai/study-material/stream",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        params: topicParamsSchema,
+        body: {
+          type: "object",
+          additionalProperties: false,
+          required: ["prompt", "mode"],
+          properties: {
+            prompt: { type: "string", minLength: 1, maxLength: 1000 },
+            mode: {
+              type: "string",
+              enum: ["flashcards", "mindmap", "questions"],
+            },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const topicContext = await getOwnedTopicContext(
+        options.contentStore,
+        request.user.sub,
+        request.params.topicId,
+      );
+      if (!topicContext) {
+        return reply.code(404).send({ error: "Tópico não encontrado." });
+      }
+
+      let streamStarted = false;
+      const send = (event: unknown): void => {
+        if (streamStarted && !reply.raw.destroyed && !reply.raw.writableEnded) {
+          reply.raw.write(`${JSON.stringify(event)}\n`);
+        }
+      };
+
+      try {
+        await requireLocalRag(options.localRagClient).stream(
+          "/generate/stream",
+          {
+            userId: request.user.sub,
+            topicId: topicContext.topic.id,
+            materialIds: topicContext.materials.map((material) => material.id),
+            prompt: request.body.prompt.trim(),
+            mode: request.body.mode,
+          },
+          () => {
+            const responseHeaders: Record<string, string | number | string[]> =
+              {};
+            for (const [name, value] of Object.entries(reply.getHeaders())) {
+              if (value !== undefined) responseHeaders[name] = value;
+            }
+            reply.hijack();
+            reply.raw.writeHead(200, {
+              ...responseHeaders,
+              "content-type": "application/x-ndjson; charset=utf-8",
+              "cache-control": "no-cache, no-transform",
+              "x-accel-buffering": "no",
+            });
+            streamStarted = true;
+          },
+          async (event) => {
+            if (
+              typeof event !== "object" ||
+              event === null ||
+              !("type" in event)
+            ) {
+              throw new LocalRagError(
+                "O serviço local de IA transmitiu um evento inválido.",
+                502,
+              );
+            }
+            if (event.type === "progress") {
+              if (
+                !("estimatedPromptTokens" in event) ||
+                !("estimatedOutputTokens" in event) ||
+                !("estimatedTotalTokens" in event) ||
+                typeof event.estimatedPromptTokens !== "number" ||
+                typeof event.estimatedOutputTokens !== "number" ||
+                typeof event.estimatedTotalTokens !== "number" ||
+                !Number.isInteger(event.estimatedPromptTokens) ||
+                !Number.isInteger(event.estimatedOutputTokens) ||
+                !Number.isInteger(event.estimatedTotalTokens) ||
+                event.estimatedPromptTokens < 0 ||
+                event.estimatedOutputTokens < 0 ||
+                event.estimatedTotalTokens !==
+                  event.estimatedPromptTokens + event.estimatedOutputTokens ||
+                event.estimatedTotalTokens > 1_000_000 ||
+                event.estimatedOutputTokens > 1_000_000
+              ) {
+                throw new LocalRagError(
+                  "O serviço local de IA transmitiu um progresso inválido.",
+                  502,
+                );
+              }
+              send({
+                type: "progress",
+                estimatedPromptTokens: event.estimatedPromptTokens,
+                estimatedOutputTokens: event.estimatedOutputTokens,
+                estimatedTotalTokens: event.estimatedTotalTokens,
+              });
+              return;
+            }
+            if (event.type === "error") {
+              if (
+                !("error" in event) ||
+                typeof event.error !== "string" ||
+                event.error.length > 1000
+              ) {
+                throw new LocalRagError(
+                  "O serviço local de IA transmitiu um erro inválido.",
+                  502,
+                );
+              }
+              send({ type: "error", error: event.error });
+              return;
+            }
+            if (
+              event.type !== "result" ||
+              !("result" in event) ||
+              typeof event.result !== "object" ||
+              event.result === null ||
+              !("sources" in event.result) ||
+              !("usage" in event.result)
+            ) {
+              throw new LocalRagError(
+                "O serviço local de IA retornou um resultado inválido.",
+                502,
+              );
+            }
+
+            const result = event.result;
+            const sources = parseLocalSources(result.sources, {
+              allowEmptyText: true,
+              allowEmptyUrl: true,
+            });
+            const usage = parseLocalTokenUsage(result.usage);
+            const model =
+              "model" in result ? parseLocalModelName(result.model) : undefined;
+            if (request.body.mode === "mindmap") {
+              if (
+                !("mermaidCode" in result) ||
+                typeof result.mermaidCode !== "string" ||
+                !/^mindmap(?:\s|$)/i.test(result.mermaidCode.trim())
+              ) {
+                throw new LocalRagError(
+                  "O serviço local de IA retornou um mapa mental inválido.",
+                  502,
+                );
+              }
+              send({
+                type: "result",
+                result: {
+                  mermaidCode: result.mermaidCode,
+                  sources,
+                  usage,
+                  ...(model ? { model } : {}),
+                },
+              });
+              return;
+            }
+
+            if (request.body.mode === "questions") {
+              if (!("questions" in result)) {
+                throw new LocalRagError(
+                  "O serviço local de IA retornou questões inválidas.",
+                  502,
+                );
+              }
+              const questions = await options.questionStore.createQuestions(
+                request.user.sub,
+                topicContext.topic.subjectId,
+                generatedQuestionInputs(
+                  topicContext.topic.id,
+                  parseLocalQuestions(result.questions),
+                ),
+              );
+              send({
+                type: "result",
+                result: {
+                  questions,
+                  sources,
+                  usage,
+                  ...(model ? { model } : {}),
+                },
+              });
+              return;
+            }
+
+            if (!("cards" in result)) {
+              throw new LocalRagError(
+                "O serviço local de IA retornou flashcards inválidos.",
+                502,
+              );
+            }
+            send({
+              type: "result",
+              result: {
+                cards: parseLocalCards(result.cards),
+                sources,
+                usage,
+                ...(model ? { model } : {}),
+              },
+            });
+          },
+        );
+      } catch (error) {
+        const streamError =
+          error instanceof LocalRagError
+            ? error
+            : new LocalRagError(
+                "O serviço local de IA está indisponível.",
+                503,
+              );
+        request.log.warn({ err: streamError }, "Falha na geração em fluxo.");
+        if (streamStarted) {
+          send({ type: "error", error: streamError.message });
+        } else {
+          return reply
+            .code(streamError.statusCode)
+            .send({ error: streamError.message });
+        }
+      } finally {
+        if (streamStarted && !reply.raw.destroyed && !reply.raw.writableEnded) {
+          reply.raw.end();
+        }
+      }
+    },
+  );
+
   app.get(
     "/api/questions",
     { preHandler: requireAuthentication },
     async (request) => options.questionStore.listQuestions(request.user.sub),
+  );
+
+  app.post<{ Params: { questionId: string }; Body: QuestionAttemptBody }>(
+    "/api/questions/:questionId/attempts",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        params: questionParamsSchema,
+        body: {
+          type: "object",
+          additionalProperties: false,
+          required: ["selectedOption"],
+          properties: {
+            selectedOption: { type: "integer", minimum: 0, maximum: 5 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const attempt = await options.questionStore.recordAttempt(
+        request.user.sub,
+        request.params.questionId,
+        request.body.selectedOption,
+      );
+      if (!attempt) {
+        return reply
+          .code(404)
+          .send({ error: "Questão não encontrada ou alternativa inválida." });
+      }
+      return attempt;
+    },
   );
 
   app.post(
@@ -749,6 +1594,8 @@ export async function buildApp(options: AppOptions) {
               type: source.type,
               url: source.url,
               text: source.text,
+              professor: "",
+              thumbnailUrl: "",
             },
           );
           if (material) {
@@ -1649,6 +2496,8 @@ function materialBodySchema() {
       type: { type: "string", enum: materialTypes },
       url: { type: "string", maxLength: 2048 },
       text: { type: "string", maxLength: 20_000 },
+      professor: { type: "string", maxLength: 200 },
+      thumbnailUrl: { type: "string", maxLength: 2048 },
     },
   } as const;
 }
@@ -1660,16 +2509,26 @@ function materialInput(body: MaterialBody): MaterialInput {
     type: body.type,
     url: body.url?.trim() ?? "",
     text: body.text?.trim() ?? "",
+    professor: body.professor?.trim() ?? "",
+    thumbnailUrl: body.thumbnailUrl?.trim() ?? "",
   };
 }
 
 function validateMaterial(input: MaterialInput): string | null {
   if (!input.title) return "Informe o título do material.";
+  if ((input.type === "video" || input.type === "law") && !input.url) {
+    return input.type === "video"
+      ? "Informe o link da videoaula."
+      : "Informe o link da lei ou norma.";
+  }
   if (!input.url && !input.text) {
     return "Informe um link ou um texto para o material.";
   }
   if (input.url && !validHttpUrl(input.url)) {
     return "O link precisa ser um endereço HTTP ou HTTPS válido.";
+  }
+  if (input.thumbnailUrl && !validHttpUrl(input.thumbnailUrl)) {
+    return "O link da miniatura precisa ser um endereço HTTP ou HTTPS válido.";
   }
   return null;
 }
@@ -1696,7 +2555,7 @@ function questionBodySchema() {
         required: ["name", "url"],
         properties: {
           name: { type: "string", minLength: 1, maxLength: 120 },
-          url: { type: "string", minLength: 1, maxLength: 2048 },
+          url: { type: "string", maxLength: 2048 },
           exam: { type: "string", maxLength: 200 },
           board: { type: "string", maxLength: 120 },
           role: { type: "string", maxLength: 160 },
@@ -1758,7 +2617,10 @@ function validateQuestion(input: StudyQuestionInput): string | null {
     return "Selecione uma alternativa correta válida.";
   }
   if (!input.source.name) return "Informe a fonte da questão.";
-  if (!validHttpUrl(input.source.url)) {
+  if (!input.source.url && input.source.name !== generatedQuestionSourceName) {
+    return "Informe o link da fonte da questão.";
+  }
+  if (input.source.url && !validHttpUrl(input.source.url)) {
     return "A fonte precisa de um endereço HTTP ou HTTPS válido.";
   }
   if (!validQuestionStatuses.includes(input.status)) {
