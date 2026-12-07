@@ -56,7 +56,7 @@ const questionStopWords = new Set(
   ),
 );
 
-function normalizedQuestionTerms(statement: string): Set<string> {
+function normalizedTerms(statement: string): Set<string> {
   const normalized = statement
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
@@ -68,12 +68,7 @@ function normalizedQuestionTerms(statement: string): Set<string> {
   );
 }
 
-function areDuplicateQuestionStatements(
-  first: string,
-  second: string,
-): boolean {
-  const normalizedFirst = normalizedQuestionTerms(first);
-  const normalizedSecond = normalizedQuestionTerms(second);
+function areDuplicateTexts(first: string, second: string): boolean {
   const plainFirst = first
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
@@ -87,6 +82,8 @@ function areDuplicateQuestionStatements(
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
   if (plainFirst === plainSecond) return true;
+  const normalizedFirst = normalizedTerms(first);
+  const normalizedSecond = normalizedTerms(second);
   if (normalizedFirst.size < 3 || normalizedSecond.size < 3) return false;
 
   let sharedTerms = 0;
@@ -110,7 +107,7 @@ export function deduplicateGeneratedQuestions<T extends { statement: string }>(
   for (const candidate of candidates) {
     if (
       knownStatements.some((statement) =>
-        areDuplicateQuestionStatements(candidate.statement, statement),
+        areDuplicateTexts(candidate.statement, statement),
       )
     ) {
       continue;
@@ -119,6 +116,27 @@ export function deduplicateGeneratedQuestions<T extends { statement: string }>(
     uniqueQuestions.push(candidate);
   }
   return uniqueQuestions;
+}
+
+export function deduplicateGeneratedFlashcards<T extends { question: string }>(
+  candidates: T[],
+  existingQuestions: readonly string[],
+): T[] {
+  const knownQuestions = [...existingQuestions];
+  const uniqueCards: T[] = [];
+
+  for (const candidate of candidates) {
+    if (
+      knownQuestions.some((question) =>
+        areDuplicateTexts(candidate.question, question),
+      )
+    ) {
+      continue;
+    }
+    knownQuestions.push(candidate.question);
+    uniqueCards.push(candidate);
+  }
+  return uniqueCards;
 }
 
 export interface QuestionStore {

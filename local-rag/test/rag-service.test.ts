@@ -519,10 +519,21 @@ describe("local RAG service", () => {
       ["material-1"],
       "1FN",
       "flashcards",
+      undefined,
+      [],
+      ["O que é atomicidade na primeira forma normal?"],
     );
     assert.equal(
       "cards" in result && result.cards[0]?.question,
       "O que é 1FN?",
+    );
+    assert.match(
+      flashcards.chats[0]?.[0]?.content ?? "",
+      /Não repita nem parafraseie os flashcards já existentes/,
+    );
+    assert.match(
+      flashcards.chats[0]?.[1]?.content ?? "",
+      /O que é atomicidade na primeira forma normal/,
     );
 
     const mindmap = createService({

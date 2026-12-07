@@ -20,6 +20,7 @@ import {
   UFC_GOVERNANCE_QUESTION_SOURCE,
 } from "./ufc-governance-questions.ts";
 import {
+  deduplicateGeneratedFlashcards,
   deduplicateGeneratedQuestions,
   validQuestionStatuses,
 } from "./questions.ts";
@@ -36,6 +37,8 @@ import { LocalRagClient, LocalRagError } from "./local-rag-client.ts";
 
 const localRagChatTimeoutMs = 660_000;
 const generatedQuestionSourceName = "Gerada pela IA";
+const flashcardSessionPrefix = "study-routine-flashcards:v1\n";
+const reviewDeckPrefix = "study-routine-review:v1\n";
 
 interface AppOptions {
   webOrigin?: string;
@@ -48,6 +51,7 @@ interface AppOptions {
   questionStore: QuestionStore;
   localRagClient?: LocalRagClient;
   authRateLimitMax?: number;
+  globalRateLimitMax?: number;
   trustProxy?: boolean | string | string[];
 }
 
@@ -86,6 +90,10 @@ interface TopicUpdateBody {
   position?: number;
   notes?: string;
   estimatedMinutes?: number | null;
+}
+
+interface TopicReviewScheduleBody {
+  dueAt: string | null;
 }
 
 interface MaterialBody {
@@ -429,7 +437,9 @@ function parseLocalCards(
       typeof card.question !== "string" ||
       typeof card.answer !== "string" ||
       card.question.trim().length === 0 ||
-      card.answer.trim().length === 0
+      card.question.trim().length > 800 ||
+      card.answer.trim().length === 0 ||
+      card.answer.trim().length > 1000
     ) {
       throw new LocalRagError(
         "O serviço local de IA retornou um flashcard inválido.",
@@ -438,6 +448,49 @@ function parseLocalCards(
     }
     return { question: card.question.trim(), answer: card.answer.trim() };
   });
+}
+
+function isFlashcardArtifact(material: Material): boolean {
+  return (
+    material.type === "document" &&
+    (material.text.startsWith(flashcardSessionPrefix) ||
+      material.text.startsWith(reviewDeckPrefix))
+  );
+}
+
+function getExistingFlashcardQuestions(materials: Material[]): string[] {
+  const questions: string[] = [];
+  for (const material of materials) {
+    if (!isFlashcardArtifact(material)) continue;
+    const prefix = material.text.startsWith(flashcardSessionPrefix)
+      ? flashcardSessionPrefix
+      : reviewDeckPrefix;
+    try {
+      const parsed: unknown = JSON.parse(material.text.slice(prefix.length));
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        !("cards" in parsed) ||
+        !Array.isArray(parsed.cards)
+      ) {
+        continue;
+      }
+      for (const card of parsed.cards) {
+        if (
+          typeof card === "object" &&
+          card !== null &&
+          "question" in card &&
+          typeof card.question === "string" &&
+          card.question.trim()
+        ) {
+          questions.push(card.question.trim().slice(0, 500));
+        }
+      }
+    } catch {
+      continue;
+    }
+  }
+  return questions.slice(0, 50);
 }
 
 function parseLocalQuestions(value: unknown): {
@@ -612,7 +665,7 @@ export async function buildApp(options: AppOptions) {
   });
   await app.register(rateLimit, {
     global: true,
-    max: 100,
+    max: options.globalRateLimitMax ?? 100,
     timeWindow: "1 minute",
   });
 
@@ -908,7 +961,10 @@ export async function buildApp(options: AppOptions) {
         return reply.code(404).send({ error: "Tópico não encontrado." });
       }
       const documents = topicContext.materials
-        .filter((material) => material.url || material.text)
+        .filter(
+          (material) =>
+            !isFlashcardArtifact(material) && (material.url || material.text),
+        )
         .map((material) => ({
           materialId: material.id,
           title: material.title,
@@ -1075,21 +1131,30 @@ export async function buildApp(options: AppOptions) {
                 topicContext.topic.id,
               )
             : undefined;
+        const existingFlashcards =
+          request.body.mode === "flashcards"
+            ? getExistingFlashcardQuestions(topicContext.materials)
+            : undefined;
+        const sourceMaterials = topicContext.materials.filter(
+          (material) => !isFlashcardArtifact(material),
+        );
         const result = await requireLocalRag(options.localRagClient).request<{
           cards?: unknown;
           model?: unknown;
           mermaidCode?: unknown;
           questions?: unknown;
           sources: unknown;
+          usage?: unknown;
         }>("/generate", {
           userId: request.user.sub,
           topicId: topicContext.topic.id,
-          materialIds: topicContext.materials.map((material) => material.id),
+          materialIds: sourceMaterials.map((material) => material.id),
           prompt: request.body.prompt.trim(),
           mode: request.body.mode,
           ...(existingQuestionStatements
             ? { existingQuestions: existingQuestionStatements }
             : {}),
+          ...(existingFlashcards ? { existingFlashcards } : {}),
         });
         const sources = parseLocalSources(result.sources, {
           allowEmptyText: true,
@@ -1132,9 +1197,24 @@ export async function buildApp(options: AppOptions) {
             ...(model ? { model } : {}),
           };
         }
+        if (request.body.mode === "flashcards") {
+          const generatedCards = parseLocalCards(result.cards);
+          const cards = deduplicateGeneratedFlashcards(
+            generatedCards,
+            existingFlashcards ?? [],
+          );
+          return {
+            cards,
+            duplicatesSkipped: generatedCards.length - cards.length,
+            sources,
+            usage: parseLocalTokenUsage(result.usage),
+            ...(model ? { model } : {}),
+          };
+        }
         return {
           cards: parseLocalCards(result.cards),
           sources,
+          usage: parseLocalTokenUsage(result.usage),
           ...(model ? { model } : {}),
         };
       } catch (error) {
@@ -1199,17 +1279,25 @@ export async function buildApp(options: AppOptions) {
                 topicContext.topic.id,
               )
             : undefined;
+        const existingFlashcards =
+          request.body.mode === "flashcards"
+            ? getExistingFlashcardQuestions(topicContext.materials)
+            : undefined;
+        const sourceMaterials = topicContext.materials.filter(
+          (material) => !isFlashcardArtifact(material),
+        );
         await requireLocalRag(options.localRagClient).stream(
           "/generate/stream",
           {
             userId: request.user.sub,
             topicId: topicContext.topic.id,
-            materialIds: topicContext.materials.map((material) => material.id),
+            materialIds: sourceMaterials.map((material) => material.id),
             prompt: request.body.prompt.trim(),
             mode: request.body.mode,
             ...(existingQuestionStatements
               ? { existingQuestions: existingQuestionStatements }
               : {}),
+            ...(existingFlashcards ? { existingFlashcards } : {}),
           },
           () => {
             const responseHeaders: Record<string, string | number | string[]> =
@@ -1359,10 +1447,23 @@ export async function buildApp(options: AppOptions) {
                 502,
               );
             }
+            const generatedCards = parseLocalCards(result.cards);
+            const cards =
+              request.body.mode === "flashcards"
+                ? deduplicateGeneratedFlashcards(
+                    generatedCards,
+                    existingFlashcards ?? [],
+                  )
+                : generatedCards;
             send({
               type: "result",
               result: {
-                cards: parseLocalCards(result.cards),
+                cards,
+                ...(request.body.mode === "flashcards"
+                  ? {
+                      duplicatesSkipped: generatedCards.length - cards.length,
+                    }
+                  : {}),
                 sources,
                 usage,
                 ...(model ? { model } : {}),
@@ -2448,6 +2549,50 @@ export async function buildApp(options: AppOptions) {
         request.user.sub,
         request.params.topicId,
         input,
+      );
+      if (!topic) {
+        return reply.code(404).send({ error: "Tópico não encontrado." });
+      }
+      return topic;
+    },
+  );
+
+  app.post<{ Params: { topicId: string }; Body: TopicReviewScheduleBody }>(
+    "/api/topics/:topicId/review-schedule",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        params: topicParamsSchema,
+        body: {
+          type: "object",
+          additionalProperties: false,
+          required: ["dueAt"],
+          properties: {
+            dueAt: {
+              anyOf: [{ type: "null" }, { type: "string", maxLength: 40 }],
+            },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const dueAt =
+        request.body.dueAt === null ? null : new Date(request.body.dueAt);
+      if (dueAt && Number.isNaN(dueAt.getTime())) {
+        return reply
+          .code(400)
+          .send({ error: "A próxima revisão informada é inválida." });
+      }
+      const topic = await options.contentStore.updateTopic(
+        request.user.sub,
+        request.params.topicId,
+        {
+          status:
+            dueAt && dueAt.getTime() <= Date.now()
+              ? "review_pending"
+              : "studied",
+          reviewDueAt: dueAt,
+        },
       );
       if (!topic) {
         return reply.code(404).send({ error: "Tópico não encontrado." });

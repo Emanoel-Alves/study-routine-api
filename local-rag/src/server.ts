@@ -96,6 +96,7 @@ interface TopicAiBody {
   topicId: string;
   materialIds: string[];
   existingQuestions?: string[];
+  existingFlashcards?: string[];
   question?: string;
   prompt?: string;
   mode?: "flashcards" | "mindmap" | "questions";
@@ -202,6 +203,11 @@ const topicAiSchema = {
       maxItems: 50,
       items: { type: "string", minLength: 1, maxLength: 500 },
     },
+    existingFlashcards: {
+      type: "array",
+      maxItems: 50,
+      items: { type: "string", minLength: 1, maxLength: 500 },
+    },
     question: { type: "string", minLength: 2, maxLength: 4000 },
     prompt: { type: "string", minLength: 1, maxLength: 1000 },
     mode: { type: "string", enum: ["flashcards", "mindmap", "questions"] },
@@ -248,6 +254,7 @@ app.post<{ Body: TopicAiBody }>(
       request.body.mode ?? "flashcards",
       undefined,
       request.body.existingQuestions,
+      request.body.existingFlashcards,
     ),
 );
 
@@ -285,6 +292,7 @@ app.post<{ Body: TopicAiBody }>(
         request.body.mode ?? "flashcards",
         (progress) => send({ type: "progress", ...progress }),
         request.body.existingQuestions,
+        request.body.existingFlashcards,
       );
       send({ type: "result", result });
     } catch (error) {

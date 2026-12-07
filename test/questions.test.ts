@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { deduplicateGeneratedQuestions } from "../src/questions.ts";
+import {
+  deduplicateGeneratedFlashcards,
+  deduplicateGeneratedQuestions,
+} from "../src/questions.ts";
 
 describe("generated question deduplication", () => {
   it("filters a reworded duplicate of an existing question", () => {
@@ -38,6 +41,27 @@ describe("generated question deduplication", () => {
 
     assert.deepEqual(deduplicateGeneratedQuestions(candidates, []), [
       candidates[0],
+    ]);
+  });
+
+  it("filters duplicate flashcards by question and keeps new concepts", () => {
+    const existing = [
+      "Qual é a principal diferença conceitual entre ETL e ELT?",
+    ];
+    const candidates = [
+      {
+        question:
+          "Qual a diferença conceitual principal entre os processos ETL e ELT?",
+        answer: "A ordem de transformação.",
+      },
+      {
+        question: "O que caracteriza a segunda forma normal?",
+        answer: "Ausência de dependência parcial.",
+      },
+    ];
+
+    assert.deepEqual(deduplicateGeneratedFlashcards(candidates, existing), [
+      candidates[1],
     ]);
   });
 });

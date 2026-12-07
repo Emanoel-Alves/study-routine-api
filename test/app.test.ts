@@ -127,12 +127,25 @@ const localRagClient = new LocalRagClient(
                 model: "gemini-3.8-flash",
               }
             : {
-                cards: [
-                  {
-                    question: "O que é RAG?",
-                    answer: "Geração aumentada por recuperação.",
-                  },
-                ],
+                cards:
+                  Array.isArray(body.existingFlashcards) &&
+                  body.existingFlashcards.length > 0
+                    ? [
+                        {
+                          question: "O que é RAG?",
+                          answer: "Resposta repetida.",
+                        },
+                        {
+                          question: "Qual a função do índice vetorial?",
+                          answer: "Localizar trechos semelhantes.",
+                        },
+                      ]
+                    : [
+                        {
+                          question: "O que é RAG?",
+                          answer: "Geração aumentada por recuperação.",
+                        },
+                      ],
                 sources: [],
                 usage: { promptTokens: 32, outputTokens: 18, totalTokens: 50 },
               };
@@ -204,6 +217,11 @@ const localRagClient = new LocalRagClient(
                       },
                     ],
                     sources: [],
+                    usage: {
+                      promptTokens: 32,
+                      outputTokens: 18,
+                      totalTokens: 50,
+                    },
                     model: "gemini-3.8-flash",
                   };
     return new Response(JSON.stringify(result), {
@@ -227,6 +245,7 @@ const contentApp = await buildApp({
   jwtSecret: "a-test-secret-that-is-long-enough-for-hs256",
   inviteCode,
   authRateLimitMax: 20,
+  globalRateLimitMax: 200,
   userStore: users,
   contentStore: content,
   planningStore: planning,
@@ -575,6 +594,21 @@ describe("study content API", () => {
       });
       const topic = topicResponse.json<{ id: string }>();
 
+      const futureReviewAt = new Date(
+        Date.now() + 5 * 24 * 60 * 60 * 1000,
+      ).toISOString();
+      const scheduledReview = await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/review-schedule`,
+        headers,
+        payload: { dueAt: futureReviewAt },
+      });
+      assert.equal(scheduledReview.statusCode, 200);
+      assert.equal(
+        scheduledReview.json<{ status: string }>().status,
+        "studied",
+      );
+
       const emptyIndexResponse = await contentApp.inject({
         method: "POST",
         url: `/api/topics/${topic.id}/ai/index`,
@@ -712,7 +746,7 @@ describe("study content API", () => {
         headers,
         payload: { prompt: "Formas normais", mode: "flashcards" },
       });
-      assert.equal(flashcardsResponse.statusCode, 200);
+      assert.equal(flashcardsResponse.statusCode, 200, flashcardsResponse.body);
       assert.equal(
         flashcardsResponse.json<{ cards: unknown[] }>().cards.length,
         1,
@@ -876,6 +910,46 @@ describe("study content API", () => {
         (localRagRequests.at(-1)?.body.existingQuestions as string[]).includes(
           generated.questions[0]?.statement ?? "",
         ),
+      );
+
+      const savedFlashcardArtifact = await contentApp.inject({
+        method: "POST",
+        url: `/api/subjects/${subject.id}/materials`,
+        headers,
+        payload: {
+          topicId: topic.id,
+          title: "Flashcards anteriores",
+          type: "document",
+          text: 'study-routine-flashcards:v1\n{"version":1,"cards":[{"id":"card-1","question":"O que é RAG?","answer":"Geração aumentada por recuperação."}]}',
+        },
+      });
+      assert.equal(savedFlashcardArtifact.statusCode, 201);
+      const artifactId = savedFlashcardArtifact.json<{ id: string }>().id;
+
+      const streamedFlashcards = await contentApp.inject({
+        method: "POST",
+        url: `/api/topics/${topic.id}/ai/study-material/stream`,
+        headers,
+        payload: { prompt: "Revisão do tópico", mode: "flashcards" },
+      });
+      const flashcardEvents = streamedFlashcards.body
+        .split("\n")
+        .filter(Boolean)
+        .map((event) => JSON.parse(event) as Record<string, unknown>);
+      const flashcardResult = flashcardEvents[1]?.result as {
+        cards: { question: string }[];
+        duplicatesSkipped: number;
+      };
+      assert.equal(flashcardResult.cards.length, 1);
+      assert.equal(flashcardResult.duplicatesSkipped, 1);
+      const flashcardRequest = localRagRequests.at(-1)?.body;
+      assert.ok(
+        (flashcardRequest?.existingFlashcards as string[]).includes(
+          "O que é RAG?",
+        ),
+      );
+      assert.ok(
+        !(flashcardRequest?.materialIds as string[]).includes(artifactId),
       );
 
       const otherToken = await register("rag-other-owner@example.com");
