@@ -118,11 +118,6 @@ export class UrlMaterialExtractor implements MaterialTextExtractor {
       }
 
       const nextUrl = new URL(location, url);
-      if (url.protocol === "https:" && nextUrl.protocol !== "https:") {
-        throw new MaterialExtractionError(
-          "O redirecionamento para HTTP não é permitido.",
-        );
-      }
       url = nextUrl;
     }
 

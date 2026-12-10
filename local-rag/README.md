@@ -111,6 +111,8 @@ Câmara, Senado, TCU e CGU), além do Crossref (artigos e publicações acadêmi
 e da Wikipédia em português. Ela combina até três resultados e salva apenas
 links e trechos curtos. DuckDuckGo pode limitar requisições automatizadas, e a
 cobertura do Crossref é acadêmica, não uma busca geral por toda a web.
+Na geração de questões, o worker considera até 16 trechos relevantes e busca
+produzir até oito questões distintas quando o material sustenta essa quantidade.
 
 Ao indexar, o worker tenta extrair o conteúdo de todo link dos materiais do
 tópico, mesmo quando já há texto ou anotações salvas. O texto extraído de
@@ -118,12 +120,13 @@ páginas HTML, PDFs ou arquivos de texto é combinado com esse conteúdo e com o
 título do material para melhorar a busca semântica. O conteúdo baixado fica
 somente em memória: são aceitos downloads de até 20 MB, PDFs têm limite de 20
 páginas e o texto indexado é limitado a 20.000 caracteres por material. Links
-para endereços locais/privados, portas não padrão e redirecionamentos inseguros
-são recusados. Se um link falhar, o texto já salvo ainda é indexado, quando
-existir, e o resultado informa o título e o motivo. Se não houver texto salvo,
-chunks já indexados desse material não são apagados por uma falha temporária.
-O aviso identifica o domínio e o caminho do link, sem exibir parâmetros de
-consulta.
+para endereços locais/privados e portas não padrão são recusados. O worker
+segue redirecionamentos HTTP(S), inclusive de HTTPS para HTTP, somente quando o
+destino também é público e usa uma porta padrão. Se um link falhar, o texto já
+salvo ainda é indexado, quando existir, e o resultado informa o título e o
+motivo. Se não houver texto salvo, chunks já indexados desse material não são
+apagados por uma falha temporária. O aviso identifica o domínio e o caminho do
+link, sem exibir parâmetros de consulta.
 
 ## Verificações
 

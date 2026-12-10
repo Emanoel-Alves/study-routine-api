@@ -21,6 +21,34 @@ describe("URL material extraction", () => {
     assert.doesNotMatch(text, /ignorado/);
   });
 
+  it("follows a public HTTPS-to-HTTP redirect such as a DOI destination", async () => {
+    const requestedUrls: string[] = [];
+    const extractor = new UrlMaterialExtractor({
+      fetch: async (url) => {
+        requestedUrls.push(url);
+        if (url === "https://doi.org/10.0000/example") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "http://example.com/article" },
+          });
+        }
+        return new Response(
+          "<html><article><p>Texto acadêmico acessível.</p></article></html>",
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      },
+      resolveHost: async () => publicAddress,
+    });
+
+    const text = await extractor.extract("https://doi.org/10.0000/example");
+
+    assert.match(text, /Texto acadêmico acessível/);
+    assert.deepEqual(requestedUrls, [
+      "https://doi.org/10.0000/example",
+      "http://example.com/article",
+    ]);
+  });
+
   it("extracts text from a PDF link", async () => {
     const extractor = new UrlMaterialExtractor({
       fetch: async () =>
@@ -59,7 +87,7 @@ describe("URL material extraction", () => {
         fetchedRequests += 1;
         return new Response(null, {
           status: 302,
-          headers: { location: "https://127.0.0.1/private" },
+          headers: { location: "http://127.0.0.1/private" },
         });
       },
       resolveHost: async () => publicAddress,

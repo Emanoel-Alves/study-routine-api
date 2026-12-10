@@ -759,6 +759,7 @@ describe("local RAG service", () => {
       existingQuestions,
     );
     assert.deepEqual("questions" in result ? result.questions : [], questions);
+    assert.equal(service.vectors.lastSearch?.limit, 16);
     const requestedFormat = service.formats[0];
     assert.ok(typeof requestedFormat === "object" && requestedFormat !== null);
     assert.equal(requestedFormat.type, "object");
@@ -766,6 +767,10 @@ describe("local RAG service", () => {
     assert.match(
       service.chats[0]?.[0]?.content ?? "",
       /Não copie questões de prova/,
+    );
+    assert.match(
+      service.chats[0]?.[0]?.content ?? "",
+      /Gere preferencialmente 8 questões, sem parar em 3 quando o contexto permitir/,
     );
     assert.match(
       service.chats[0]?.[1]?.content ?? "",
@@ -800,5 +805,45 @@ describe("local RAG service", () => {
       (error: unknown) =>
         error instanceof RagServiceError && error.statusCode === 502,
     );
+  });
+
+  it("generates eight distinct questions when the indexed context supports them", async () => {
+    const questions = Array.from({ length: 8 }, (_, index) => ({
+      statement: `Qual conceito de dados é avaliado na questão ${index + 1}?`,
+      options: [
+        `Conceito correto ${index + 1}`,
+        `Distrator A ${index + 1}`,
+        `Distrator B ${index + 1}`,
+        `Distrator C ${index + 1}`,
+      ],
+      correctOption: 0,
+      explanation: `A questão ${index + 1} verifica um conceito presente no contexto.`,
+    }));
+    const service = createService({
+      response: JSON.stringify({ questions }),
+    });
+    service.vectors.documents.set("user-1:topic-1:material-1", [
+      {
+        userId: "user-1",
+        topicId: "topic-1",
+        materialId: "material-1",
+        title: "Dados",
+        url: "https://example.com/dados",
+        text: "Conteúdo suficiente para gerar questões variadas.",
+        chunkIndex: 0,
+        vector: [1],
+      },
+    ]);
+
+    const result = await service.service.generateStudyMaterial(
+      "user-1",
+      "topic-1",
+      ["material-1"],
+      "Conceitos principais",
+      "questions",
+    );
+
+    assert.equal("questions" in result ? result.questions.length : 0, 8);
+    assert.equal(service.vectors.lastSearch?.limit, 16);
   });
 });
