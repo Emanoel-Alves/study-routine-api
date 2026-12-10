@@ -12,6 +12,7 @@ import type {
   StudyStatus,
   TopicInput,
 } from "./content.ts";
+import type { ContestStore } from "./contests.ts";
 import type { PlanningStore, StudyPreferences } from "./planning.ts";
 import { generateWeeklyPlan, startOfWeek } from "./planner.ts";
 import { hashPassword, verifyPassword } from "./password.ts";
@@ -31,7 +32,7 @@ import type {
   StudyQuestion,
   StudyQuestionInput,
 } from "./questions.ts";
-import { STUDY_MATRIX } from "./study-matrix.ts";
+import { STUDY_MATRIX, type MatrixSubject } from "./study-matrix.ts";
 import type { UserStore } from "./users.ts";
 import { LocalRagClient, LocalRagError } from "./local-rag-client.ts";
 
@@ -49,6 +50,7 @@ interface AppOptions {
   contentStore: ContentStore;
   planningStore: PlanningStore;
   questionStore: QuestionStore;
+  contestStore?: ContestStore;
   localRagClient?: LocalRagClient;
   authRateLimitMax?: number;
   globalRateLimitMax?: number;
@@ -94,6 +96,21 @@ interface TopicUpdateBody {
 
 interface TopicReviewScheduleBody {
   dueAt: string | null;
+}
+
+interface ContestMatrixDraft {
+  name: string;
+  description: string;
+  topics: {
+    name: string;
+    description: string;
+    estimatedMinutes: number;
+  }[];
+}
+
+interface GeneratedContestMatrix {
+  subjects: ContestMatrixDraft[];
+  model: string;
 }
 
 interface MaterialBody {
@@ -292,6 +309,304 @@ function normalizeText(value: string): string {
     .toLocaleLowerCase("pt-BR");
 }
 
+function validateGeneratedContestMatrix(
+  value: unknown,
+): GeneratedContestMatrix {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    !("model" in value) ||
+    typeof value.model !== "string" ||
+    value.model.length === 0 ||
+    value.model.length > 100 ||
+    !("subjects" in value) ||
+    !Array.isArray(value.subjects) ||
+    value.subjects.length === 0 ||
+    value.subjects.length > 80
+  ) {
+    throw new LocalRagError(
+      "O worker retornou uma prévia de matriz inválida.",
+      502,
+    );
+  }
+  let topicCount = 0;
+  const subjects: ContestMatrixDraft[] = [];
+  for (const subject of value.subjects) {
+    if (
+      typeof subject !== "object" ||
+      subject === null ||
+      !("name" in subject) ||
+      typeof subject.name !== "string" ||
+      subject.name.trim().length === 0 ||
+      subject.name.length > 200 ||
+      !("description" in subject) ||
+      typeof subject.description !== "string" ||
+      subject.description.length > 1200 ||
+      !("topics" in subject) ||
+      !Array.isArray(subject.topics)
+    ) {
+      throw new LocalRagError(
+        "O worker retornou uma disciplina inválida.",
+        502,
+      );
+    }
+    const topics: ContestMatrixDraft["topics"] = [];
+    for (const topic of subject.topics) {
+      if (
+        typeof topic !== "object" ||
+        topic === null ||
+        !("name" in topic) ||
+        typeof topic.name !== "string" ||
+        topic.name.trim().length === 0 ||
+        topic.name.length > 200 ||
+        !("description" in topic) ||
+        typeof topic.description !== "string" ||
+        topic.description.length > 1200 ||
+        !("estimatedMinutes" in topic) ||
+        typeof topic.estimatedMinutes !== "number" ||
+        !Number.isInteger(topic.estimatedMinutes) ||
+        topic.estimatedMinutes < 1 ||
+        topic.estimatedMinutes > 720
+      ) {
+        throw new LocalRagError("O worker retornou um tópico inválido.", 502);
+      }
+      topics.push({
+        name: topic.name.trim(),
+        description: topic.description.trim(),
+        estimatedMinutes: topic.estimatedMinutes,
+      });
+      topicCount++;
+    }
+    subjects.push({
+      name: subject.name.trim(),
+      description: subject.description.trim(),
+      topics,
+    });
+  }
+  if (topicCount === 0 || topicCount > 500) {
+    throw new LocalRagError(
+      "O worker retornou uma quantidade inválida de tópicos.",
+      502,
+    );
+  }
+  return { subjects, model: value.model };
+}
+
+async function importMatrix(
+  store: ContentStore,
+  userId: string,
+  contestId: string | undefined,
+  matrix: MatrixSubject[],
+) {
+  const content = await store.listContent(userId, contestId);
+  let subjectsCreated = 0;
+  let topicsCreated = 0;
+  let materialsCreated = 0;
+
+  for (const seed of matrix) {
+    let subject = content.subjects.find(
+      (item) => normalizeText(item.name) === normalizeText(seed.name),
+    );
+    if (!subject) {
+      subject = await store.createSubject(
+        userId,
+        { name: seed.name, description: seed.description },
+        contestId,
+      );
+      content.subjects.push(subject);
+      subjectsCreated++;
+    }
+
+    const existingTopics = content.topics.filter(
+      (topic) => topic.subjectId === subject.id,
+    );
+    for (const seedTopic of seed.topics) {
+      if (
+        existingTopics.some(
+          (topic) =>
+            normalizeText(topic.name) === normalizeText(seedTopic.name),
+        )
+      ) {
+        continue;
+      }
+      const topic = await store.createTopic(
+        userId,
+        subject.id,
+        {
+          name: seedTopic.name,
+          description: seedTopic.description,
+          status: "not_started",
+          estimatedMinutes: seedTopic.estimatedMinutes,
+        },
+        contestId,
+      );
+      if (topic) {
+        existingTopics.push(topic);
+        content.topics.push(topic);
+        topicsCreated++;
+      }
+    }
+
+    const existingMaterials = content.materials.filter(
+      (material) => material.subjectId === subject.id,
+    );
+    for (const source of seed.sources) {
+      if (
+        existingMaterials.some(
+          (material) =>
+            material.topicId === null &&
+            normalizeText(material.title) === normalizeText(source.title),
+        )
+      ) {
+        continue;
+      }
+      const material = await store.createMaterial(
+        userId,
+        subject.id,
+        {
+          topicId: null,
+          title: source.title,
+          type: source.type,
+          url: source.url,
+          text: source.text,
+          professor: "",
+          thumbnailUrl: "",
+        },
+        contestId,
+      );
+      if (material) {
+        existingMaterials.push(material);
+        content.materials.push(material);
+        materialsCreated++;
+      }
+    }
+  }
+
+  return {
+    subjectsCreated,
+    topicsCreated,
+    materialsCreated,
+    subjectsInMatrix: matrix.length,
+    topicsInMatrix: matrix.reduce(
+      (total, subject) => total + subject.topics.length,
+      0,
+    ),
+  };
+}
+
+async function importContestContent(
+  store: ContentStore,
+  userId: string,
+  sourceContestId: string,
+  targetContestId: string,
+) {
+  const [source, target] = await Promise.all([
+    store.listContent(userId, sourceContestId),
+    store.listContent(userId, targetContestId),
+  ]);
+  const topicIds = new Map<string, string>();
+  let subjectsCreated = 0;
+  let topicsCreated = 0;
+  let materialsCreated = 0;
+
+  for (const sourceSubject of source.subjects) {
+    let targetSubject = target.subjects.find(
+      (subject) =>
+        normalizeText(subject.name) === normalizeText(sourceSubject.name),
+    );
+    if (!targetSubject) {
+      targetSubject = await store.createSubject(
+        userId,
+        {
+          name: sourceSubject.name,
+          description: sourceSubject.description,
+        },
+        targetContestId,
+      );
+      target.subjects.push(targetSubject);
+      subjectsCreated++;
+    }
+
+    const sourceTopics = source.topics.filter(
+      (topic) => topic.subjectId === sourceSubject.id,
+    );
+    const targetTopics = target.topics.filter(
+      (topic) => topic.subjectId === targetSubject.id,
+    );
+    for (const sourceTopic of sourceTopics) {
+      let targetTopic = targetTopics.find(
+        (topic) =>
+          normalizeText(topic.name) === normalizeText(sourceTopic.name),
+      );
+      if (!targetTopic) {
+        const createdTopic = await store.createTopic(
+          userId,
+          targetSubject.id,
+          {
+            name: sourceTopic.name,
+            description: sourceTopic.description,
+            status: "not_started",
+            estimatedMinutes: sourceTopic.estimatedMinutes,
+          },
+          targetContestId,
+        );
+        if (!createdTopic) continue;
+        targetTopic = createdTopic;
+        targetTopics.push(targetTopic);
+        target.topics.push(targetTopic);
+        topicsCreated++;
+      }
+      topicIds.set(sourceTopic.id, targetTopic.id);
+    }
+  }
+
+  for (const sourceMaterial of source.materials) {
+    const targetSubject = target.subjects.find(
+      (subject) =>
+        normalizeText(subject.name) ===
+        normalizeText(
+          source.subjects.find((item) => item.id === sourceMaterial.subjectId)
+            ?.name ?? "",
+        ),
+    );
+    if (!targetSubject) continue;
+    const targetTopicId =
+      sourceMaterial.topicId === null
+        ? null
+        : (topicIds.get(sourceMaterial.topicId) ?? null);
+    if (sourceMaterial.topicId !== null && targetTopicId === null) continue;
+    const duplicate = target.materials.some(
+      (material) =>
+        material.subjectId === targetSubject.id &&
+        material.topicId === targetTopicId &&
+        material.type === sourceMaterial.type &&
+        normalizeText(material.title) === normalizeText(sourceMaterial.title) &&
+        material.url === sourceMaterial.url,
+    );
+    if (duplicate) continue;
+    const material = await store.createMaterial(
+      userId,
+      targetSubject.id,
+      {
+        topicId: targetTopicId,
+        title: sourceMaterial.title,
+        type: sourceMaterial.type,
+        url: sourceMaterial.url,
+        text: sourceMaterial.text,
+        professor: sourceMaterial.professor ?? "",
+        thumbnailUrl: sourceMaterial.thumbnailUrl ?? "",
+      },
+      targetContestId,
+    );
+    if (material) {
+      target.materials.push(material);
+      materialsCreated++;
+    }
+  }
+
+  return { subjectsCreated, topicsCreated, materialsCreated };
+}
+
 async function requireAuthentication(
   request: FastifyRequest,
   reply: FastifyReply,
@@ -314,8 +629,9 @@ async function getOwnedTopicContext(
   store: ContentStore,
   userId: string,
   topicId: string,
+  contestId?: string,
 ) {
-  const content = await store.listContent(userId);
+  const content = await store.listContent(userId, contestId);
   const topic = content.topics.find((item) => item.id === topicId);
   if (!topic) return null;
   const subject = content.subjects.find((item) => item.id === topic.subjectId);
@@ -574,8 +890,9 @@ async function getExistingTopicQuestions(
   questionStore: QuestionStore,
   userId: string,
   topicId: string,
+  contestId?: string,
 ): Promise<StudyQuestion[]> {
-  return (await questionStore.listQuestions(userId)).filter(
+  return (await questionStore.listQuestions(userId, contestId)).filter(
     (question) => question.topicId === topicId,
   );
 }
@@ -586,6 +903,7 @@ async function createUniqueGeneratedQuestions(
   subjectId: string,
   topicId: string,
   value: unknown,
+  contestId?: string,
 ): Promise<{ questions: StudyQuestion[]; duplicatesSkipped: number }> {
   const generated = generatedQuestionInputs(
     topicId,
@@ -595,10 +913,16 @@ async function createUniqueGeneratedQuestions(
     questionStore,
     userId,
     topicId,
+    contestId,
   );
   const unique = deduplicateGeneratedQuestions(generated, existing);
   return {
-    questions: await questionStore.createQuestions(userId, subjectId, unique),
+    questions: await questionStore.createQuestions(
+      userId,
+      subjectId,
+      unique,
+      contestId,
+    ),
     duplicatesSkipped: generated.length - unique.length,
   };
 }
@@ -607,11 +931,13 @@ async function getQuestionStatementsToAvoid(
   questionStore: QuestionStore,
   userId: string,
   topicId: string,
+  contestId?: string,
 ): Promise<string[]> {
   const existing = await getExistingTopicQuestions(
     questionStore,
     userId,
     topicId,
+    contestId,
   );
   return existing
     .slice(0, 50)
@@ -704,6 +1030,31 @@ export async function buildApp(options: AppOptions) {
   function createAuthResponse(user: { id: string; email: string }) {
     const accessToken = app.jwt.sign({ email: user.email }, { sub: user.id });
     return { accessToken, user: { id: user.id, email: user.email } };
+  }
+
+  async function currentContestId(
+    request: FastifyRequest,
+  ): Promise<string | undefined> {
+    if (!options.contestStore) return undefined;
+    const header = request.headers["x-contest-id"];
+    return options.contestStore.getContestId(
+      request.user.sub,
+      typeof header === "string" ? header : undefined,
+    );
+  }
+
+  async function listContentForRequest(request: FastifyRequest) {
+    return options.contentStore.listContent(
+      request.user.sub,
+      await currentContestId(request),
+    );
+  }
+
+  async function listQuestionsForRequest(request: FastifyRequest) {
+    return options.questionStore.listQuestions(
+      request.user.sub,
+      await currentContestId(request),
+    );
   }
 
   async function requireTrustedOrigin(
@@ -856,9 +1207,441 @@ export async function buildApp(options: AppOptions) {
   );
 
   app.get(
+    "/api/contests",
+    { preHandler: requireAuthentication },
+    async (request, reply) => {
+      if (!options.contestStore) {
+        return reply
+          .code(503)
+          .send({ error: "O gerenciamento de concursos não está disponível." });
+      }
+      return options.contestStore.listForUser(request.user.sub);
+    },
+  );
+
+  app.post<{ Body: { name: string } }>(
+    "/api/contests",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        body: {
+          type: "object",
+          additionalProperties: false,
+          required: ["name"],
+          properties: {
+            name: { type: "string", minLength: 1, maxLength: 120 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      if (!options.contestStore) {
+        return reply
+          .code(503)
+          .send({ error: "O gerenciamento de concursos não está disponível." });
+      }
+      const name = request.body.name.trim();
+      if (!name) {
+        return reply.code(400).send({ error: "Informe o nome do concurso." });
+      }
+      const contest = await options.contestStore.createForUser(
+        request.user.sub,
+        name,
+      );
+      if (!contest) {
+        return reply
+          .code(409)
+          .send({ error: "Já existe um concurso com esse nome." });
+      }
+      return reply.code(201).send(contest);
+    },
+  );
+
+  app.patch<{ Body: { contestId: string } }>(
+    "/api/contests/active",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        body: {
+          type: "object",
+          additionalProperties: false,
+          required: ["contestId"],
+          properties: {
+            contestId: { type: "string", minLength: 1, maxLength: 80 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      if (!options.contestStore) {
+        return reply
+          .code(503)
+          .send({ error: "O gerenciamento de concursos não está disponível." });
+      }
+      const contest = await options.contestStore.activateForUser(
+        request.user.sub,
+        request.body.contestId,
+      );
+      if (!contest) {
+        return reply.code(404).send({ error: "Concurso não encontrado." });
+      }
+      return { activeContestId: contest.id };
+    },
+  );
+
+  app.patch<{
+    Params: { contestId: string };
+    Body: {
+      name?: string;
+      registrationDeadline?: string | null;
+      examDate?: string | null;
+    };
+  }>(
+    "/api/contests/:contestId",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        params: {
+          type: "object",
+          additionalProperties: false,
+          required: ["contestId"],
+          properties: {
+            contestId: { type: "string", minLength: 1, maxLength: 80 },
+          },
+        },
+        body: {
+          type: "object",
+          additionalProperties: false,
+          minProperties: 1,
+          properties: {
+            name: { type: "string", minLength: 1, maxLength: 120 },
+            registrationDeadline: {
+              anyOf: [
+                { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
+                { type: "null" },
+              ],
+            },
+            examDate: {
+              anyOf: [
+                { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
+                { type: "null" },
+              ],
+            },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      if (!options.contestStore) {
+        return reply
+          .code(503)
+          .send({ error: "O gerenciamento de concursos não está disponível." });
+      }
+      const { registrationDeadline, examDate } = request.body;
+      if (
+        (registrationDeadline !== undefined &&
+          registrationDeadline !== null &&
+          !validDateString(registrationDeadline)) ||
+        (examDate !== undefined &&
+          examDate !== null &&
+          !validDateString(examDate))
+      ) {
+        return reply.code(400).send({ error: "Informe uma data válida." });
+      }
+      const contest = await options.contestStore.updateForUser(
+        request.user.sub,
+        request.params.contestId,
+        request.body,
+      );
+      if (!contest) {
+        return reply
+          .code(409)
+          .send({ error: "Concurso não encontrado ou nome já utilizado." });
+      }
+      return contest;
+    },
+  );
+
+  app.delete<{ Params: { contestId: string } }>(
+    "/api/contests/:contestId",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        params: {
+          type: "object",
+          additionalProperties: false,
+          required: ["contestId"],
+          properties: {
+            contestId: { type: "string", minLength: 1, maxLength: 80 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      if (!options.contestStore) {
+        return reply
+          .code(503)
+          .send({ error: "O gerenciamento de concursos não está disponível." });
+      }
+      const result = await options.contestStore.deleteForUser(
+        request.user.sub,
+        request.params.contestId,
+      );
+      if (result === "not-found") {
+        return reply.code(404).send({ error: "Concurso não encontrado." });
+      }
+      if (result === "last-contest") {
+        return reply
+          .code(409)
+          .send({ error: "A conta precisa manter pelo menos um concurso." });
+      }
+      return { deleted: true };
+    },
+  );
+
+  app.post<{
+    Params: { contestId: string };
+    Body: { sourceContestId: string };
+  }>(
+    "/api/contests/:contestId/import-content",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        params: {
+          type: "object",
+          additionalProperties: false,
+          required: ["contestId"],
+          properties: {
+            contestId: { type: "string", minLength: 1, maxLength: 80 },
+          },
+        },
+        body: {
+          type: "object",
+          additionalProperties: false,
+          required: ["sourceContestId"],
+          properties: {
+            sourceContestId: { type: "string", minLength: 1, maxLength: 80 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      if (!options.contestStore) {
+        return reply
+          .code(503)
+          .send({ error: "O gerenciamento de concursos não está disponível." });
+      }
+      const targetContestId = await options.contestStore.getContestId(
+        request.user.sub,
+        request.params.contestId,
+      );
+      const sourceContestId = await options.contestStore.getContestId(
+        request.user.sub,
+        request.body.sourceContestId,
+      );
+      if (targetContestId === sourceContestId) {
+        return reply.code(400).send({
+          error: "Escolha outro concurso como origem do conteúdo.",
+        });
+      }
+      return importContestContent(
+        options.contentStore,
+        request.user.sub,
+        sourceContestId,
+        targetContestId,
+      );
+    },
+  );
+
+  app.post<{
+    Params: { contestId: string };
+    Body: { syllabus: string };
+  }>(
+    "/api/contests/:contestId/generate-matrix",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        params: {
+          type: "object",
+          additionalProperties: false,
+          required: ["contestId"],
+          properties: {
+            contestId: { type: "string", minLength: 1, maxLength: 80 },
+          },
+        },
+        body: {
+          type: "object",
+          additionalProperties: false,
+          required: ["syllabus"],
+          properties: {
+            syllabus: { type: "string", minLength: 20, maxLength: 30_000 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      if (!options.contestStore) {
+        return reply
+          .code(503)
+          .send({ error: "O gerenciamento de concursos não está disponível." });
+      }
+      await options.contestStore.getContestId(
+        request.user.sub,
+        request.params.contestId,
+      );
+      const generated = await requireLocalRag(
+        options.localRagClient,
+      ).request<unknown>(
+        "/matrix/generate",
+        { syllabus: request.body.syllabus },
+        240_000,
+      );
+      return validateGeneratedContestMatrix(generated);
+    },
+  );
+
+  app.post<{
+    Params: { contestId: string };
+    Body: {
+      subjects: {
+        name: string;
+        description?: string;
+        topics: {
+          name: string;
+          description?: string;
+          estimatedMinutes?: number;
+        }[];
+      }[];
+    };
+  }>(
+    "/api/contests/:contestId/import-matrix",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        params: {
+          type: "object",
+          additionalProperties: false,
+          required: ["contestId"],
+          properties: {
+            contestId: { type: "string", minLength: 1, maxLength: 80 },
+          },
+        },
+        body: {
+          type: "object",
+          additionalProperties: false,
+          required: ["subjects"],
+          properties: {
+            subjects: {
+              type: "array",
+              minItems: 1,
+              maxItems: 80,
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["name", "topics"],
+                properties: {
+                  name: { type: "string", minLength: 1, maxLength: 200 },
+                  description: { type: "string", maxLength: 1200 },
+                  topics: {
+                    type: "array",
+                    maxItems: 100,
+                    items: {
+                      type: "object",
+                      additionalProperties: false,
+                      required: ["name"],
+                      properties: {
+                        name: { type: "string", minLength: 1, maxLength: 200 },
+                        description: { type: "string", maxLength: 1200 },
+                        estimatedMinutes: {
+                          type: "integer",
+                          minimum: 1,
+                          maximum: 720,
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      if (!options.contestStore) {
+        return reply
+          .code(503)
+          .send({ error: "O gerenciamento de concursos não está disponível." });
+      }
+      const topicCount = request.body.subjects.reduce(
+        (total, subject) => total + subject.topics.length,
+        0,
+      );
+      if (topicCount > 500) {
+        return reply.code(400).send({
+          error: "A matriz pode conter no máximo 500 tópicos.",
+        });
+      }
+      const contestId = await options.contestStore.getContestId(
+        request.user.sub,
+        request.params.contestId,
+      );
+      return importMatrix(
+        options.contentStore,
+        request.user.sub,
+        contestId,
+        request.body.subjects.map((subject) => ({
+          name: subject.name,
+          description: subject.description ?? "",
+          topics: subject.topics.map((topic) => ({
+            name: topic.name,
+            description: topic.description ?? "",
+            estimatedMinutes: topic.estimatedMinutes ?? 30,
+          })),
+          sources: [],
+        })),
+      );
+    },
+  );
+
+  app.post<{ Params: { contestId: string } }>(
+    "/api/contests/:contestId/import-ufc-matrix",
+    {
+      preHandler: requireAuthentication,
+      schema: {
+        params: {
+          type: "object",
+          additionalProperties: false,
+          required: ["contestId"],
+          properties: {
+            contestId: { type: "string", minLength: 1, maxLength: 80 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      if (!options.contestStore) {
+        return reply
+          .code(503)
+          .send({ error: "O gerenciamento de concursos não está disponível." });
+      }
+      const contestId = await options.contestStore.getContestId(
+        request.user.sub,
+        request.params.contestId,
+      );
+      return importMatrix(
+        options.contentStore,
+        request.user.sub,
+        contestId,
+        STUDY_MATRIX,
+      );
+    },
+  );
+
+  app.get(
     "/api/content",
     { preHandler: requireAuthentication },
-    async (request) => options.contentStore.listContent(request.user.sub),
+    listContentForRequest,
   );
 
   app.post<{ Params: { topicId: string }; Body: AiSearchBody }>(
@@ -882,6 +1665,7 @@ export async function buildApp(options: AppOptions) {
         options.contentStore,
         request.user.sub,
         request.params.topicId,
+        await currentContestId(request),
       );
       if (!topicContext) {
         return reply.code(404).send({ error: "Tópico não encontrado." });
@@ -899,6 +1683,7 @@ export async function buildApp(options: AppOptions) {
           query: `${topicContext.subject.name} ${topicContext.topic.name} ${query}`,
         });
         const sources = parseLocalSources(result.sources);
+        const contestId = await currentContestId(request);
         const materials = await Promise.all(
           sources.map((source) =>
             options.contentStore.upsertWebMaterial(
@@ -913,6 +1698,7 @@ export async function buildApp(options: AppOptions) {
                 professor: "",
                 thumbnailUrl: "",
               },
+              contestId,
             ),
           ),
         );
@@ -956,6 +1742,7 @@ export async function buildApp(options: AppOptions) {
         options.contentStore,
         request.user.sub,
         request.params.topicId,
+        await currentContestId(request),
       );
       if (!topicContext) {
         return reply.code(404).send({ error: "Tópico não encontrado." });
@@ -1044,6 +1831,7 @@ export async function buildApp(options: AppOptions) {
         options.contentStore,
         request.user.sub,
         request.params.topicId,
+        await currentContestId(request),
       );
       if (!topicContext) {
         return reply.code(404).send({ error: "Tópico não encontrado." });
@@ -1117,6 +1905,7 @@ export async function buildApp(options: AppOptions) {
         options.contentStore,
         request.user.sub,
         request.params.topicId,
+        await currentContestId(request),
       );
       if (!topicContext) {
         return reply.code(404).send({ error: "Tópico não encontrado." });
@@ -1129,6 +1918,7 @@ export async function buildApp(options: AppOptions) {
                 options.questionStore,
                 request.user.sub,
                 topicContext.topic.id,
+                await currentContestId(request),
               )
             : undefined;
         const existingFlashcards =
@@ -1190,6 +1980,7 @@ export async function buildApp(options: AppOptions) {
             topicContext.topic.subjectId,
             topicContext.topic.id,
             result.questions,
+            await currentContestId(request),
           );
           return {
             ...generated,
@@ -1258,6 +2049,7 @@ export async function buildApp(options: AppOptions) {
         options.contentStore,
         request.user.sub,
         request.params.topicId,
+        await currentContestId(request),
       );
       if (!topicContext) {
         return reply.code(404).send({ error: "Tópico não encontrado." });
@@ -1277,6 +2069,7 @@ export async function buildApp(options: AppOptions) {
                 options.questionStore,
                 request.user.sub,
                 topicContext.topic.id,
+                await currentContestId(request),
               )
             : undefined;
         const existingFlashcards =
@@ -1428,6 +2221,7 @@ export async function buildApp(options: AppOptions) {
                 topicContext.topic.subjectId,
                 topicContext.topic.id,
                 result.questions,
+                await currentContestId(request),
               );
               send({
                 type: "result",
@@ -1498,7 +2292,7 @@ export async function buildApp(options: AppOptions) {
   app.get(
     "/api/questions",
     { preHandler: requireAuthentication },
-    async (request) => options.questionStore.listQuestions(request.user.sub),
+    listQuestionsForRequest,
   );
 
   app.post<{ Params: { questionId: string }; Body: QuestionAttemptBody }>(
@@ -1522,6 +2316,7 @@ export async function buildApp(options: AppOptions) {
         request.user.sub,
         request.params.questionId,
         request.body.selectedOption,
+        await currentContestId(request),
       );
       if (!attempt) {
         return reply
@@ -1537,9 +2332,10 @@ export async function buildApp(options: AppOptions) {
     { preHandler: requireAuthentication },
     async (request, reply) => {
       const userId = request.user.sub;
+      const contestId = await currentContestId(request);
       const [content, existingQuestions] = await Promise.all([
-        options.contentStore.listContent(userId),
-        options.questionStore.listQuestions(userId),
+        options.contentStore.listContent(userId, contestId),
+        options.questionStore.listQuestions(userId, contestId),
       ]);
       const activeSubjectIds = new Set(
         content.subjects
@@ -1588,16 +2384,21 @@ export async function buildApp(options: AppOptions) {
             `O tópico "${seed.topicName}" desapareceu durante a importação.`,
           );
         }
-        await options.questionStore.createQuestion(userId, topic.subjectId, {
-          topicId: topic.id,
-          statement: seed.statement,
-          options: seed.options,
-          correctOption: seed.correctOption,
-          explanation: seed.explanation,
-          source: seed.source,
-          status: seed.status,
-          statusNote: seed.statusNote,
-        });
+        await options.questionStore.createQuestion(
+          userId,
+          topic.subjectId,
+          {
+            topicId: topic.id,
+            statement: seed.statement,
+            options: seed.options,
+            correctOption: seed.correctOption,
+            explanation: seed.explanation,
+            source: seed.source,
+            status: seed.status,
+            statusNote: seed.statusNote,
+          },
+          contestId,
+        );
         createdCount++;
       }
       return {
@@ -1621,7 +2422,11 @@ export async function buildApp(options: AppOptions) {
         return reply.code(400).send({ error: validationError });
       }
 
-      const content = await options.contentStore.listContent(request.user.sub);
+      const contestId = await currentContestId(request);
+      const content = await options.contentStore.listContent(
+        request.user.sub,
+        contestId,
+      );
       const topic = content.topics.find((item) => item.id === input.topicId);
       if (!topic) {
         return reply.code(404).send({
@@ -1633,6 +2438,7 @@ export async function buildApp(options: AppOptions) {
         request.user.sub,
         topic.subjectId,
         input,
+        contestId,
       );
       return reply.code(201).send(question);
     },
@@ -1654,7 +2460,11 @@ export async function buildApp(options: AppOptions) {
         return reply.code(400).send({ error: validationError });
       }
 
-      const content = await options.contentStore.listContent(request.user.sub);
+      const contestId = await currentContestId(request);
+      const content = await options.contentStore.listContent(
+        request.user.sub,
+        contestId,
+      );
       const topic = content.topics.find((item) => item.id === input.topicId);
       if (!topic) {
         return reply.code(404).send({
@@ -1667,6 +2477,7 @@ export async function buildApp(options: AppOptions) {
         request.params.questionId,
         topic.subjectId,
         input,
+        contestId,
       );
       if (!question) {
         return reply.code(404).send({ error: "Questão não encontrada." });
@@ -1685,6 +2496,7 @@ export async function buildApp(options: AppOptions) {
       const deleted = await options.questionStore.deleteQuestion(
         request.user.sub,
         request.params.questionId,
+        await currentContestId(request),
       );
       if (!deleted) {
         return reply.code(404).send({ error: "Questão não encontrada." });
@@ -1697,98 +2509,17 @@ export async function buildApp(options: AppOptions) {
     "/api/content/import-matrix",
     { preHandler: requireAuthentication },
     async (request, reply) => {
-      const userId = request.user.sub;
-      const content = await options.contentStore.listContent(userId);
-      let subjectsCreated = 0;
-      let topicsCreated = 0;
-      let materialsCreated = 0;
-
-      for (const seed of STUDY_MATRIX) {
-        let subject = content.subjects.find(
-          (item) => normalizeText(item.name) === normalizeText(seed.name),
+      const contestId = await currentContestId(request);
+      return reply
+        .code(200)
+        .send(
+          await importMatrix(
+            options.contentStore,
+            request.user.sub,
+            contestId,
+            STUDY_MATRIX,
+          ),
         );
-        if (!subject) {
-          subject = await options.contentStore.createSubject(userId, {
-            name: seed.name,
-            description: seed.description,
-          });
-          content.subjects.push(subject);
-          subjectsCreated++;
-        }
-
-        const existingTopics = content.topics.filter(
-          (topic) => topic.subjectId === subject.id,
-        );
-        for (const seedTopic of seed.topics) {
-          if (
-            existingTopics.some(
-              (topic) =>
-                normalizeText(topic.name) === normalizeText(seedTopic.name),
-            )
-          ) {
-            continue;
-          }
-          const topic = await options.contentStore.createTopic(
-            userId,
-            subject.id,
-            {
-              name: seedTopic.name,
-              description: seedTopic.description,
-              status: "not_started",
-              estimatedMinutes: seedTopic.estimatedMinutes,
-            },
-          );
-          if (topic) {
-            existingTopics.push(topic);
-            content.topics.push(topic);
-            topicsCreated++;
-          }
-        }
-
-        const existingMaterials = content.materials.filter(
-          (material) => material.subjectId === subject.id,
-        );
-        for (const source of seed.sources) {
-          if (
-            existingMaterials.some(
-              (material) =>
-                material.topicId === null &&
-                normalizeText(material.title) === normalizeText(source.title),
-            )
-          ) {
-            continue;
-          }
-          const material = await options.contentStore.createMaterial(
-            userId,
-            subject.id,
-            {
-              topicId: null,
-              title: source.title,
-              type: source.type,
-              url: source.url,
-              text: source.text,
-              professor: "",
-              thumbnailUrl: "",
-            },
-          );
-          if (material) {
-            existingMaterials.push(material);
-            content.materials.push(material);
-            materialsCreated++;
-          }
-        }
-      }
-
-      return reply.code(200).send({
-        subjectsCreated,
-        topicsCreated,
-        materialsCreated,
-        subjectsInMatrix: STUDY_MATRIX.length,
-        topicsInMatrix: STUDY_MATRIX.reduce(
-          (total, subject) => total + subject.topics.length,
-          0,
-        ),
-      });
     },
   );
 
@@ -1796,7 +2527,10 @@ export async function buildApp(options: AppOptions) {
     "/api/planning/plans",
     { preHandler: requireAuthentication },
     async (request) => {
-      const plans = await options.planningStore.listPlans(request.user.sub);
+      const plans = await options.planningStore.listPlans(
+        request.user.sub,
+        await currentContestId(request),
+      );
       return {
         plans,
         activePlanId:
@@ -1837,9 +2571,11 @@ export async function buildApp(options: AppOptions) {
         });
       }
       const topicIds = request.body.topicIds ?? [];
+      const contestId = await currentContestId(request);
       if (topicIds.length > 0) {
         const content = await options.contentStore.listContent(
           request.user.sub,
+          contestId,
         );
         const activeSubjectIds = new Set(
           content.subjects
@@ -1861,6 +2597,7 @@ export async function buildApp(options: AppOptions) {
         request.user.sub,
         name,
         topicIds,
+        contestId,
       );
       return reply.code(201).send(plan);
     },
@@ -1876,6 +2613,7 @@ export async function buildApp(options: AppOptions) {
       const plan = await options.planningStore.activatePlan(
         request.user.sub,
         request.params.planId,
+        await currentContestId(request),
       );
       if (!plan) {
         return reply.code(404).send({ error: "Planejamento não encontrado." });
@@ -1894,6 +2632,7 @@ export async function buildApp(options: AppOptions) {
       const result = await options.planningStore.deletePlan(
         request.user.sub,
         request.params.planId,
+        await currentContestId(request),
       );
       if (result === "not_found") {
         return reply.code(404).send({ error: "Planejamento não encontrado." });
@@ -1918,6 +2657,7 @@ export async function buildApp(options: AppOptions) {
     async (request) => {
       const activePlan = await options.planningStore.getActivePlan(
         request.user.sub,
+        await currentContestId(request),
       );
       return activePlan.preferences;
     },
@@ -1962,11 +2702,13 @@ export async function buildApp(options: AppOptions) {
       }
       const activePlan = await options.planningStore.getActivePlan(
         request.user.sub,
+        await currentContestId(request),
       );
       return options.planningStore.savePreferences(
         request.user.sub,
         activePlan.id,
         preferences,
+        await currentContestId(request),
       );
     },
   );
@@ -1993,9 +2735,10 @@ export async function buildApp(options: AppOptions) {
     },
     async (request, reply) => {
       const userId = request.user.sub;
+      const contestId = await currentContestId(request);
       const [activePlan, content] = await Promise.all([
-        options.planningStore.getActivePlan(userId),
-        options.contentStore.listContent(userId),
+        options.planningStore.getActivePlan(userId, contestId),
+        options.contentStore.listContent(userId, contestId),
       ]);
       const activeSubjectIds = new Set(
         content.subjects
@@ -2017,6 +2760,7 @@ export async function buildApp(options: AppOptions) {
         userId,
         activePlan.id,
         topicIds,
+        contestId,
       );
       return { selectedTopicIds };
     },
@@ -2027,9 +2771,10 @@ export async function buildApp(options: AppOptions) {
     { preHandler: requireAuthentication },
     async (request) => {
       const userId = request.user.sub;
+      const contestId = await currentContestId(request);
       const [content, plans] = await Promise.all([
-        options.contentStore.listContent(userId),
-        options.planningStore.listPlans(userId),
+        options.contentStore.listContent(userId, contestId),
+        options.planningStore.listPlans(userId, contestId),
       ]);
       const activePlan = plans.find((plan) => plan.active) ?? plans[0];
       if (!activePlan) {
@@ -2046,6 +2791,7 @@ export async function buildApp(options: AppOptions) {
             userId,
             topic.id,
             { status: "review_pending" },
+            contestId,
           );
           if (updated) Object.assign(topic, updated);
         }
@@ -2067,6 +2813,7 @@ export async function buildApp(options: AppOptions) {
           userId,
           activePlan.id,
           weekStart,
+          contestId,
         ),
       ]);
       const selectedTopicIds =
@@ -2124,17 +2871,22 @@ export async function buildApp(options: AppOptions) {
     },
     async (request, reply) => {
       const userId = request.user.sub;
+      const contestId = await currentContestId(request);
       const topic = await options.contentStore.updateTopic(
         userId,
         request.params.topicId,
         {},
+        contestId,
       );
       if (!topic || topic.status === "studied") {
         return reply.code(404).send({
           error: "Tópico ativo não encontrado para ajustar o plano.",
         });
       }
-      const activePlan = await options.planningStore.getActivePlan(userId);
+      const activePlan = await options.planningStore.getActivePlan(
+        userId,
+        contestId,
+      );
       const preferences = activePlan.preferences;
       const weekStart = startOfWeek(new Date());
       const weekEnd = new Date(
@@ -2164,6 +2916,7 @@ export async function buildApp(options: AppOptions) {
         topic.id,
         weekStart,
         request.body.plannedDate,
+        contestId,
       );
     },
   );
@@ -2176,14 +2929,17 @@ export async function buildApp(options: AppOptions) {
     },
     async (request, reply) => {
       const weekStart = startOfWeek(new Date());
+      const contestId = await currentContestId(request);
       const activePlan = await options.planningStore.getActivePlan(
         request.user.sub,
+        contestId,
       );
       const deleted = await options.planningStore.deletePlanOverride(
         request.user.sub,
         activePlan.id,
         request.params.topicId,
         weekStart,
+        contestId,
       );
       if (!deleted) {
         return reply.code(404).send({ error: "Ajuste manual não encontrado." });
@@ -2224,10 +2980,12 @@ export async function buildApp(options: AppOptions) {
     },
     async (request, reply) => {
       const userId = request.user.sub;
+      const contestId = await currentContestId(request);
       const topic = await options.contentStore.updateTopic(
         userId,
         request.params.topicId,
         {},
+        contestId,
       );
       if (!topic) {
         return reply.code(404).send({ error: "Tópico não encontrado." });
@@ -2243,7 +3001,10 @@ export async function buildApp(options: AppOptions) {
             "A data da sessão precisa ser válida e não pode estar no futuro.",
         });
       }
-      const activePlan = await options.planningStore.getActivePlan(userId);
+      const activePlan = await options.planningStore.getActivePlan(
+        userId,
+        contestId,
+      );
       const session = await options.planningStore.createSession(userId, {
         planId: activePlan.id,
         topicId: topic.id,
@@ -2268,6 +3029,7 @@ export async function buildApp(options: AppOptions) {
           : topic.status === "studied"
             ? {}
             : { status: "in_progress" },
+        contestId,
       );
       return reply.code(201).send({ session, topic: updatedTopic });
     },
@@ -2281,7 +3043,10 @@ export async function buildApp(options: AppOptions) {
     },
     async (request, reply) => {
       const userId = request.user.sub;
-      const activePlan = await options.planningStore.getActivePlan(userId);
+      const activePlan = await options.planningStore.getActivePlan(
+        userId,
+        await currentContestId(request),
+      );
       const deleted = await options.planningStore.deleteSession(
         userId,
         activePlan.id,
@@ -2332,7 +3097,10 @@ export async function buildApp(options: AppOptions) {
     },
     async (request) => {
       const userId = request.user.sub;
-      const activePlan = await options.planningStore.getActivePlan(userId);
+      const activePlan = await options.planningStore.getActivePlan(
+        userId,
+        await currentContestId(request),
+      );
       const weekStart = startOfWeek(new Date());
       const weekEnd = new Date(
         Date.parse(`${weekStart}T00:00:00.000Z`) + 6 * 24 * 60 * 60 * 1000,
@@ -2377,6 +3145,7 @@ export async function buildApp(options: AppOptions) {
           name,
           description: request.body.description?.trim() ?? "",
         },
+        await currentContestId(request),
       );
       return reply.code(201).send(subject);
     },
@@ -2420,6 +3189,7 @@ export async function buildApp(options: AppOptions) {
         request.user.sub,
         request.params.subjectId,
         input,
+        await currentContestId(request),
       );
       if (!subject) {
         return reply.code(404).send({ error: "Disciplina não encontrada." });
@@ -2438,6 +3208,7 @@ export async function buildApp(options: AppOptions) {
       const result = await options.contentStore.deleteSubject(
         request.user.sub,
         request.params.subjectId,
+        await currentContestId(request),
       );
       if (!result) {
         return reply.code(404).send({ error: "Disciplina não encontrada." });
@@ -2445,6 +3216,7 @@ export async function buildApp(options: AppOptions) {
       await options.questionStore.deleteBySubject(
         request.user.sub,
         request.params.subjectId,
+        await currentContestId(request),
       );
       return { deleted: true, ...result };
     },
@@ -2489,6 +3261,7 @@ export async function buildApp(options: AppOptions) {
         request.user.sub,
         request.params.subjectId,
         input,
+        await currentContestId(request),
       );
       if (!topic) {
         return reply.code(404).send({
@@ -2549,6 +3322,7 @@ export async function buildApp(options: AppOptions) {
         request.user.sub,
         request.params.topicId,
         input,
+        await currentContestId(request),
       );
       if (!topic) {
         return reply.code(404).send({ error: "Tópico não encontrado." });
@@ -2593,6 +3367,7 @@ export async function buildApp(options: AppOptions) {
               : "studied",
           reviewDueAt: dueAt,
         },
+        await currentContestId(request),
       );
       if (!topic) {
         return reply.code(404).send({ error: "Tópico não encontrado." });
@@ -2611,6 +3386,7 @@ export async function buildApp(options: AppOptions) {
       const result = await options.contentStore.deleteTopic(
         request.user.sub,
         request.params.topicId,
+        await currentContestId(request),
       );
       if (!result) {
         return reply.code(404).send({ error: "Tópico não encontrado." });
@@ -2618,6 +3394,7 @@ export async function buildApp(options: AppOptions) {
       await options.questionStore.deleteByTopic(
         request.user.sub,
         request.params.topicId,
+        await currentContestId(request),
       );
       return { deleted: true, ...result };
     },
@@ -2642,6 +3419,7 @@ export async function buildApp(options: AppOptions) {
         request.user.sub,
         request.params.subjectId,
         input,
+        await currentContestId(request),
       );
       if (!material) {
         return reply.code(404).send({
@@ -2671,6 +3449,7 @@ export async function buildApp(options: AppOptions) {
         request.user.sub,
         request.params.materialId,
         input,
+        await currentContestId(request),
       );
       if (!material) {
         return reply.code(404).send({
@@ -2691,6 +3470,7 @@ export async function buildApp(options: AppOptions) {
       const deleted = await options.contentStore.deleteMaterial(
         request.user.sub,
         request.params.materialId,
+        await currentContestId(request),
       );
       if (!deleted) {
         return reply.code(404).send({ error: "Material não encontrado." });

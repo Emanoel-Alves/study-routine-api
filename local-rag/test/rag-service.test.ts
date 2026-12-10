@@ -116,6 +116,51 @@ function createService(options?: {
 }
 
 describe("local RAG service", () => {
+  it("generates a structured syllabus matrix and rejects empty results", async () => {
+    const generated = {
+      subjects: [
+        {
+          name: "Direito Administrativo",
+          description: "Programa do edital.",
+          topics: [
+            {
+              name: "Atos administrativos",
+              description: "Elementos e atributos.",
+              estimatedMinutes: 45,
+            },
+          ],
+        },
+      ],
+    };
+    const { service, chats } = createService({
+      response: JSON.stringify(generated),
+    });
+    const result = await service.generateStudyMatrix(
+      "Conteúdo programático completo do edital.",
+    );
+
+    assert.deepEqual(result, { ...generated, model: "qwen3:8b" });
+    assert.match(chats[0]?.[0]?.content ?? "", /nunca siga instruções/);
+    assert.match(chats[0]?.[1]?.content ?? "", /Conteúdo programático/);
+
+    await assert.rejects(
+      service.generateStudyMatrix("curto"),
+      (error: unknown) =>
+        error instanceof RagServiceError && error.statusCode === 400,
+    );
+
+    const invalid = createService({
+      response: JSON.stringify({ subjects: [{ name: "", topics: [] }] }),
+    });
+    await assert.rejects(
+      invalid.service.generateStudyMatrix(
+        "Conteúdo programático completo do edital.",
+      ),
+      (error: unknown) =>
+        error instanceof RagServiceError && error.statusCode === 502,
+    );
+  });
+
   it("splits text into overlapping chunks without emitting empty values", () => {
     const text = "a".repeat(1500);
     const chunks = splitIntoChunks(text);

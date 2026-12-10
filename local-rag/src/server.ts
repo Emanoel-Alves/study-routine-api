@@ -85,6 +85,10 @@ interface SearchBody {
   query: string;
 }
 
+interface MatrixBody {
+  syllabus: string;
+}
+
 interface IndexBody {
   userId: string;
   topicId: string;
@@ -122,6 +126,24 @@ function safeEqual(first: string, second: string): boolean {
 }
 
 app.get("/health", async () => ({ status: "ok" }));
+
+app.post<{ Body: MatrixBody }>(
+  "/matrix/generate",
+  {
+    preHandler: requireApiKey,
+    schema: {
+      body: {
+        type: "object",
+        additionalProperties: false,
+        required: ["syllabus"],
+        properties: {
+          syllabus: { type: "string", minLength: 20, maxLength: 30_000 },
+        },
+      },
+    },
+  },
+  async (request) => service.generateStudyMatrix(request.body.syllabus),
+);
 
 app.post<{ Body: SearchBody }>(
   "/search",

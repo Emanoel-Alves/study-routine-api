@@ -140,31 +140,47 @@ export function deduplicateGeneratedFlashcards<T extends { question: string }>(
 }
 
 export interface QuestionStore {
-  listQuestions(userId: string): Promise<StudyQuestion[]>;
+  listQuestions(userId: string, contestId?: string): Promise<StudyQuestion[]>;
   createQuestion(
     userId: string,
     subjectId: string,
     input: StudyQuestionInput,
+    contestId?: string,
   ): Promise<StudyQuestion>;
   createQuestions(
     userId: string,
     subjectId: string,
     inputs: StudyQuestionInput[],
+    contestId?: string,
   ): Promise<StudyQuestion[]>;
   recordAttempt(
     userId: string,
     questionId: string,
     selectedOption: number,
+    contestId?: string,
   ): Promise<QuestionAttempt | null>;
   updateQuestion(
     userId: string,
     questionId: string,
     subjectId: string,
     input: StudyQuestionInput,
+    contestId?: string,
   ): Promise<StudyQuestion | null>;
-  deleteQuestion(userId: string, questionId: string): Promise<boolean>;
-  deleteByTopic(userId: string, topicId: string): Promise<void>;
-  deleteBySubject(userId: string, subjectId: string): Promise<void>;
+  deleteQuestion(
+    userId: string,
+    questionId: string,
+    contestId?: string,
+  ): Promise<boolean>;
+  deleteByTopic(
+    userId: string,
+    topicId: string,
+    contestId?: string,
+  ): Promise<void>;
+  deleteBySubject(
+    userId: string,
+    subjectId: string,
+    contestId?: string,
+  ): Promise<void>;
 }
 
 interface QuestionDocument extends Omit<
@@ -173,6 +189,7 @@ interface QuestionDocument extends Omit<
 > {
   _id: ObjectId;
   userId: string;
+  contestId?: string;
   subjectId: ObjectId;
   topicId: ObjectId;
   attempts?: QuestionAttempt[];
@@ -189,14 +206,23 @@ export class MongoQuestionStore implements QuestionStore {
 
   async ensureIndexes(): Promise<void> {
     await Promise.all([
-      this.questions.createIndex({ userId: 1, subjectId: 1, createdAt: -1 }),
-      this.questions.createIndex({ userId: 1, topicId: 1 }),
+      this.questions.createIndex({
+        userId: 1,
+        contestId: 1,
+        subjectId: 1,
+        createdAt: -1,
+      }),
+      this.questions.createIndex({ userId: 1, contestId: 1, topicId: 1 }),
     ]);
   }
 
-  async listQuestions(userId: string): Promise<StudyQuestion[]> {
+  async listQuestions(
+    userId: string,
+    contestId?: string,
+  ): Promise<StudyQuestion[]> {
+    const scope = contestId === undefined ? {} : { contestId };
     const questions = await this.questions
-      .find({ userId })
+      .find({ userId, ...scope })
       .sort({ createdAt: -1, _id: 1 })
       .toArray();
     return questions.map(toStudyQuestion);
@@ -206,10 +232,13 @@ export class MongoQuestionStore implements QuestionStore {
     userId: string,
     subjectId: string,
     input: StudyQuestionInput,
+    contestId?: string,
   ): Promise<StudyQuestion> {
+    const scope = contestId === undefined ? {} : { contestId };
     const document: QuestionDocument = {
       _id: new ObjectId(),
       userId,
+      ...scope,
       subjectId: new ObjectId(subjectId),
       topicId: new ObjectId(input.topicId),
       statement: input.statement,
@@ -231,12 +260,15 @@ export class MongoQuestionStore implements QuestionStore {
     userId: string,
     subjectId: string,
     inputs: StudyQuestionInput[],
+    contestId?: string,
   ): Promise<StudyQuestion[]> {
     if (inputs.length === 0) return [];
+    const scope = contestId === undefined ? {} : { contestId };
     const now = new Date();
     const documents: QuestionDocument[] = inputs.map((input) => ({
       _id: new ObjectId(),
       userId,
+      ...scope,
       subjectId: new ObjectId(subjectId),
       topicId: new ObjectId(input.topicId),
       statement: input.statement,
@@ -258,10 +290,16 @@ export class MongoQuestionStore implements QuestionStore {
     userId: string,
     questionId: string,
     selectedOption: number,
+    contestId?: string,
   ): Promise<QuestionAttempt | null> {
     const id = toObjectId(questionId);
     if (!id) return null;
-    const question = await this.questions.findOne({ _id: id, userId });
+    const scope = contestId === undefined ? {} : { contestId };
+    const question = await this.questions.findOne({
+      _id: id,
+      userId,
+      ...scope,
+    });
     if (
       !question ||
       question.status !== "active" ||
@@ -278,7 +316,7 @@ export class MongoQuestionStore implements QuestionStore {
       attemptedAt: new Date(),
     };
     const updated = await this.questions.findOneAndUpdate(
-      { _id: id, userId },
+      { _id: id, userId, ...scope },
       { $push: { attempts: attempt } },
       { returnDocument: "after" },
     );
@@ -290,11 +328,13 @@ export class MongoQuestionStore implements QuestionStore {
     questionId: string,
     subjectId: string,
     input: StudyQuestionInput,
+    contestId?: string,
   ): Promise<StudyQuestion | null> {
     const id = toObjectId(questionId);
     if (!id) return null;
+    const scope = contestId === undefined ? {} : { contestId };
     const result = await this.questions.findOneAndUpdate(
-      { _id: id, userId },
+      { _id: id, userId, ...scope },
       {
         $set: {
           subjectId: new ObjectId(subjectId),
@@ -314,28 +354,45 @@ export class MongoQuestionStore implements QuestionStore {
     return result === null ? null : toStudyQuestion(result);
   }
 
-  async deleteQuestion(userId: string, questionId: string): Promise<boolean> {
+  async deleteQuestion(
+    userId: string,
+    questionId: string,
+    contestId?: string,
+  ): Promise<boolean> {
     const id = toObjectId(questionId);
     if (!id) return false;
+    const scope = contestId === undefined ? {} : { contestId };
     const result = await this.questions.deleteOne({
       _id: id,
       userId,
+      ...scope,
     });
     return result.deletedCount === 1;
   }
 
-  async deleteByTopic(userId: string, topicId: string): Promise<void> {
+  async deleteByTopic(
+    userId: string,
+    topicId: string,
+    contestId?: string,
+  ): Promise<void> {
     const id = toObjectId(topicId);
     if (!id) return;
-    await this.questions.deleteMany({ userId, topicId: id });
+    const scope = contestId === undefined ? {} : { contestId };
+    await this.questions.deleteMany({ userId, topicId: id, ...scope });
   }
 
-  async deleteBySubject(userId: string, subjectId: string): Promise<void> {
+  async deleteBySubject(
+    userId: string,
+    subjectId: string,
+    contestId?: string,
+  ): Promise<void> {
     const id = toObjectId(subjectId);
     if (!id) return;
+    const scope = contestId === undefined ? {} : { contestId };
     await this.questions.deleteMany({
       userId,
       subjectId: id,
+      ...scope,
     });
   }
 }

@@ -9,36 +9,60 @@ import type {
   TopicInput,
 } from "../src/content.ts";
 
-type Owned<T> = T & { userId: string };
+type Owned<T> = T & { userId: string; contestId?: string };
 
 export class MemoryContentStore implements ContentStore {
   private readonly subjects = new Map<string, Owned<Subject>>();
   private readonly topics = new Map<string, Owned<Topic>>();
   private readonly materials = new Map<string, Owned<Material>>();
   private nextId = 1;
+  readonly listedContestIds: (string | undefined)[] = [];
 
-  async listContent(userId: string): Promise<ContentSnapshot> {
+  async listContent(
+    userId: string,
+    contestId?: string,
+  ): Promise<ContentSnapshot> {
+    this.listedContestIds.push(contestId);
     return {
       subjects: [...this.subjects.values()]
-        .filter((item) => item.userId === userId)
+        .filter(
+          (item) =>
+            item.userId === userId &&
+            (contestId === undefined || item.contestId === contestId),
+        )
         .map(stripOwner),
       topics: [...this.topics.values()]
-        .filter((item) => item.userId === userId)
+        .filter(
+          (item) =>
+            item.userId === userId &&
+            (contestId === undefined || item.contestId === contestId),
+        )
         .map(stripOwner),
       materials: [...this.materials.values()]
-        .filter((item) => item.userId === userId)
+        .filter(
+          (item) =>
+            item.userId === userId &&
+            (contestId === undefined || item.contestId === contestId),
+        )
         .map(stripOwner),
     };
   }
 
-  async createSubject(userId: string, input: SubjectInput): Promise<Subject> {
+  async createSubject(
+    userId: string,
+    input: SubjectInput,
+    contestId?: string,
+  ): Promise<Subject> {
     const subjects = [...this.subjects.values()].filter(
-      (item) => item.userId === userId,
+      (item) =>
+        item.userId === userId &&
+        (contestId === undefined || item.contestId === contestId),
     );
     const subject: Owned<Subject> = {
       ...input,
       id: this.id(),
       userId,
+      ...(contestId === undefined ? {} : { contestId }),
       notes: "",
       position: Math.max(-1, ...subjects.map((item) => item.position)) + 1,
       archived: false,
@@ -83,15 +107,27 @@ export class MemoryContentStore implements ContentStore {
     userId: string,
     subjectId: string,
     input: TopicInput,
+    contestId?: string,
   ): Promise<Topic | null> {
     const subject = this.subjects.get(subjectId);
-    if (!subject || subject.userId !== userId || subject.archived) return null;
+    if (
+      !subject ||
+      subject.userId !== userId ||
+      subject.archived ||
+      (contestId !== undefined && subject.contestId !== contestId)
+    ) {
+      return null;
+    }
     const topics = [...this.topics.values()].filter(
-      (topic) => topic.userId === userId && topic.subjectId === subjectId,
+      (topic) =>
+        topic.userId === userId &&
+        topic.subjectId === subjectId &&
+        (contestId === undefined || topic.contestId === contestId),
     );
     const topic: Owned<Topic> = {
       id: this.id(),
       userId,
+      ...(contestId === undefined ? {} : { contestId }),
       subjectId,
       name: input.name,
       description: input.description,
@@ -142,18 +178,31 @@ export class MemoryContentStore implements ContentStore {
     userId: string,
     subjectId: string,
     input: MaterialInput,
+    contestId?: string,
   ): Promise<Material | null> {
     const subject = this.subjects.get(subjectId);
-    if (!subject || subject.userId !== userId) return null;
+    if (
+      !subject ||
+      subject.userId !== userId ||
+      (contestId !== undefined && subject.contestId !== contestId)
+    ) {
+      return null;
+    }
     if (input.topicId !== null) {
       const topic = this.topics.get(input.topicId);
-      if (!topic || topic.userId !== userId || topic.subjectId !== subjectId) {
+      if (
+        !topic ||
+        topic.userId !== userId ||
+        topic.subjectId !== subjectId ||
+        (contestId !== undefined && topic.contestId !== contestId)
+      ) {
         return null;
       }
     }
     const material: Owned<Material> = {
       id: this.id(),
       userId,
+      ...(contestId === undefined ? {} : { contestId }),
       subjectId,
       ...input,
       origin: "user",
@@ -169,15 +218,18 @@ export class MemoryContentStore implements ContentStore {
     subjectId: string,
     topicId: string,
     input: Omit<MaterialInput, "topicId">,
+    contestId?: string,
   ): Promise<Material | null> {
     const subject = this.subjects.get(subjectId);
     const topic = this.topics.get(topicId);
     if (
       !subject ||
       subject.userId !== userId ||
+      (contestId !== undefined && subject.contestId !== contestId) ||
       !topic ||
       topic.userId !== userId ||
-      topic.subjectId !== subjectId
+      topic.subjectId !== subjectId ||
+      (contestId !== undefined && topic.contestId !== contestId)
     ) {
       return null;
     }
@@ -185,6 +237,7 @@ export class MemoryContentStore implements ContentStore {
     const existing = [...this.materials.values()].find(
       (material) =>
         material.userId === userId &&
+        (contestId === undefined || material.contestId === contestId) &&
         material.topicId === topicId &&
         material.url === input.url &&
         material.origin === "web",
@@ -197,6 +250,7 @@ export class MemoryContentStore implements ContentStore {
     const material: Owned<Material> = {
       id: this.id(),
       userId,
+      ...(contestId === undefined ? {} : { contestId }),
       subjectId,
       topicId,
       ...input,
@@ -241,8 +295,11 @@ export class MemoryContentStore implements ContentStore {
   }
 }
 
-function stripOwner<T extends { userId: string }>(item: T): Omit<T, "userId"> {
-  const { userId, ...publicItem } = item;
+function stripOwner<T extends { userId: string; contestId?: string }>(
+  item: T,
+): Omit<T, "userId" | "contestId"> {
+  const { userId, contestId, ...publicItem } = item;
   void userId;
+  void contestId;
   return publicItem;
 }

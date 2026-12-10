@@ -5,6 +5,7 @@ import { MongoPlanningStore } from "./planning.ts";
 import { MongoQuestionStore } from "./questions.ts";
 import { LocalRagClient } from "./local-rag-client.ts";
 import { MongoUserStore } from "./users.ts";
+import { MongoContestStore } from "./contests.ts";
 
 const port = Number(process.env.PORT ?? 3000);
 const host = process.env.HOST ?? "0.0.0.0";
@@ -43,10 +44,12 @@ try {
   const content = new MongoContentStore(mongo, process.env.MONGODB_DATABASE);
   const planning = new MongoPlanningStore(mongo, process.env.MONGODB_DATABASE);
   const questions = new MongoQuestionStore(mongo, process.env.MONGODB_DATABASE);
+  const contests = new MongoContestStore(mongo, process.env.MONGODB_DATABASE);
   await users.ensureIndexes();
   await content.ensureIndexes();
   await planning.ensureIndexes();
   await questions.ensureIndexes();
+  await contests.ensureIndexes();
 
   const app = await buildApp({
     logger: true,
@@ -54,6 +57,7 @@ try {
     contentStore: content,
     planningStore: planning,
     questionStore: questions,
+    contestStore: contests,
     localRagClient: new LocalRagClient({
       url: process.env.LOCAL_RAG_URL,
       secret: process.env.LOCAL_RAG_SECRET,

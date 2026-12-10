@@ -76,21 +76,28 @@ export interface MaterialInput {
 }
 
 export interface ContentStore {
-  listContent(userId: string): Promise<ContentSnapshot>;
-  createSubject(userId: string, input: SubjectInput): Promise<Subject>;
+  listContent(userId: string, contestId?: string): Promise<ContentSnapshot>;
+  createSubject(
+    userId: string,
+    input: SubjectInput,
+    contestId?: string,
+  ): Promise<Subject>;
   updateSubject(
     userId: string,
     subjectId: string,
     input: Partial<SubjectInput> & { archived?: boolean; notes?: string },
+    contestId?: string,
   ): Promise<Subject | null>;
   deleteSubject(
     userId: string,
     subjectId: string,
+    contestId?: string,
   ): Promise<{ topics: number; materials: number } | null>;
   createTopic(
     userId: string,
     subjectId: string,
     input: TopicInput,
+    contestId?: string,
   ): Promise<Topic | null>;
   updateTopic(
     userId: string,
@@ -100,33 +107,43 @@ export interface ContentStore {
       notes?: string;
       reviewDueAt?: Date | null;
     },
+    contestId?: string,
   ): Promise<Topic | null>;
   deleteTopic(
     userId: string,
     topicId: string,
+    contestId?: string,
   ): Promise<{ materials: number } | null>;
   createMaterial(
     userId: string,
     subjectId: string,
     input: MaterialInput,
+    contestId?: string,
   ): Promise<Material | null>;
   upsertWebMaterial(
     userId: string,
     subjectId: string,
     topicId: string,
     input: Omit<MaterialInput, "topicId">,
+    contestId?: string,
   ): Promise<Material | null>;
   updateMaterial(
     userId: string,
     materialId: string,
     input: MaterialInput,
+    contestId?: string,
   ): Promise<Material | null>;
-  deleteMaterial(userId: string, materialId: string): Promise<boolean>;
+  deleteMaterial(
+    userId: string,
+    materialId: string,
+    contestId?: string,
+  ): Promise<boolean>;
 }
 
 interface SubjectDocument {
   _id: ObjectId;
   userId: string;
+  contestId?: string;
   name: string;
   description: string;
   notes: string;
@@ -139,6 +156,7 @@ interface SubjectDocument {
 interface TopicDocument {
   _id: ObjectId;
   userId: string;
+  contestId?: string;
   subjectId: ObjectId;
   name: string;
   description: string;
@@ -154,6 +172,7 @@ interface TopicDocument {
 interface MaterialDocument {
   _id: ObjectId;
   userId: string;
+  contestId?: string;
   subjectId: ObjectId;
   topicId: ObjectId | null;
   title: string;
@@ -182,21 +201,41 @@ export class MongoContentStore implements ContentStore {
 
   async ensureIndexes(): Promise<void> {
     await Promise.all([
-      this.subjects.createIndex({ userId: 1, position: 1 }),
-      this.topics.createIndex({ userId: 1, subjectId: 1, position: 1 }),
-      this.materials.createIndex({ userId: 1, subjectId: 1, type: 1 }),
-      this.materials.createIndex({ userId: 1, topicId: 1 }),
+      this.subjects.createIndex({ userId: 1, contestId: 1, position: 1 }),
+      this.topics.createIndex({
+        userId: 1,
+        contestId: 1,
+        subjectId: 1,
+        position: 1,
+      }),
+      this.materials.createIndex({
+        userId: 1,
+        contestId: 1,
+        subjectId: 1,
+        type: 1,
+      }),
+      this.materials.createIndex({ userId: 1, contestId: 1, topicId: 1 }),
     ]);
   }
 
-  async listContent(userId: string): Promise<ContentSnapshot> {
+  async listContent(
+    userId: string,
+    contestId?: string,
+  ): Promise<ContentSnapshot> {
+    const scope = contestId === undefined ? {} : { contestId };
     const [subjects, topics, materials] = await Promise.all([
-      this.subjects.find({ userId }).sort({ position: 1, name: 1 }).toArray(),
+      this.subjects
+        .find({ userId, ...scope })
+        .sort({ position: 1, name: 1 })
+        .toArray(),
       this.topics
-        .find({ userId })
+        .find({ userId, ...scope })
         .sort({ subjectId: 1, position: 1, name: 1 })
         .toArray(),
-      this.materials.find({ userId }).sort({ createdAt: -1 }).toArray(),
+      this.materials
+        .find({ userId, ...scope })
+        .sort({ createdAt: -1 })
+        .toArray(),
     ]);
 
     return {
@@ -206,16 +245,22 @@ export class MongoContentStore implements ContentStore {
     };
   }
 
-  async createSubject(userId: string, input: SubjectInput): Promise<Subject> {
+  async createSubject(
+    userId: string,
+    input: SubjectInput,
+    contestId?: string,
+  ): Promise<Subject> {
+    const scope = contestId === undefined ? {} : { contestId };
     const now = new Date();
     const lastSubject = await this.subjects
-      .find({ userId })
+      .find({ userId, ...scope })
       .sort({ position: -1 })
       .limit(1)
       .next();
     const document: SubjectDocument = {
       _id: new ObjectId(),
       userId,
+      ...scope,
       ...input,
       notes: "",
       position: (lastSubject?.position ?? -1) + 1,
@@ -231,12 +276,14 @@ export class MongoContentStore implements ContentStore {
     userId: string,
     subjectId: string,
     input: Partial<SubjectInput> & { archived?: boolean; notes?: string },
+    contestId?: string,
   ): Promise<Subject | null> {
     const id = objectId(subjectId);
     if (!id) return null;
+    const scope = contestId === undefined ? {} : { contestId };
 
     const result = await this.subjects.findOneAndUpdate(
-      { _id: id, userId },
+      { _id: id, userId, ...scope },
       { $set: { ...input, updatedAt: new Date() } },
       { returnDocument: "after" },
     );
@@ -246,15 +293,19 @@ export class MongoContentStore implements ContentStore {
   async deleteSubject(
     userId: string,
     subjectId: string,
+    contestId?: string,
   ): Promise<{ topics: number; materials: number } | null> {
     const id = objectId(subjectId);
-    if (!id || !(await this.subjects.findOne({ _id: id, userId }))) return null;
+    if (!id) return null;
+    const scope = contestId === undefined ? {} : { contestId };
+    if (!(await this.subjects.findOne({ _id: id, userId, ...scope })))
+      return null;
 
     const [topicResult, materialResult] = await Promise.all([
-      this.topics.deleteMany({ userId, subjectId: id }),
-      this.materials.deleteMany({ userId, subjectId: id }),
+      this.topics.deleteMany({ userId, subjectId: id, ...scope }),
+      this.materials.deleteMany({ userId, subjectId: id, ...scope }),
     ]);
-    await this.subjects.deleteOne({ _id: id, userId });
+    await this.subjects.deleteOne({ _id: id, userId, ...scope });
     return {
       topics: topicResult.deletedCount,
       materials: materialResult.deletedCount,
@@ -265,13 +316,16 @@ export class MongoContentStore implements ContentStore {
     userId: string,
     subjectId: string,
     input: TopicInput,
+    contestId?: string,
   ): Promise<Topic | null> {
     const parentId = objectId(subjectId);
+    const scope = contestId === undefined ? {} : { contestId };
     if (
       !parentId ||
       !(await this.subjects.findOne({
         _id: parentId,
         userId,
+        ...scope,
         archived: false,
       }))
     ) {
@@ -280,13 +334,14 @@ export class MongoContentStore implements ContentStore {
 
     const now = new Date();
     const lastTopic = await this.topics
-      .find({ userId, subjectId: parentId })
+      .find({ userId, subjectId: parentId, ...scope })
       .sort({ position: -1 })
       .limit(1)
       .next();
     const document: TopicDocument = {
       _id: new ObjectId(),
       userId,
+      ...scope,
       subjectId: parentId,
       name: input.name,
       description: input.description,
@@ -310,12 +365,14 @@ export class MongoContentStore implements ContentStore {
       notes?: string;
       reviewDueAt?: Date | null;
     },
+    contestId?: string,
   ): Promise<Topic | null> {
     const id = objectId(topicId);
     if (!id) return null;
+    const scope = contestId === undefined ? {} : { contestId };
 
     const result = await this.topics.findOneAndUpdate(
-      { _id: id, userId },
+      { _id: id, userId, ...scope },
       { $set: { ...input, updatedAt: new Date() } },
       { returnDocument: "after" },
     );
@@ -325,15 +382,20 @@ export class MongoContentStore implements ContentStore {
   async deleteTopic(
     userId: string,
     topicId: string,
+    contestId?: string,
   ): Promise<{ materials: number } | null> {
     const id = objectId(topicId);
-    if (!id || !(await this.topics.findOne({ _id: id, userId }))) return null;
+    if (!id) return null;
+    const scope = contestId === undefined ? {} : { contestId };
+    if (!(await this.topics.findOne({ _id: id, userId, ...scope })))
+      return null;
 
     const materialResult = await this.materials.deleteMany({
       userId,
       topicId: id,
+      ...scope,
     });
-    await this.topics.deleteOne({ _id: id, userId });
+    await this.topics.deleteOne({ _id: id, userId, ...scope });
     return { materials: materialResult.deletedCount };
   }
 
@@ -341,13 +403,15 @@ export class MongoContentStore implements ContentStore {
     userId: string,
     subjectId: string,
     input: MaterialInput,
+    contestId?: string,
   ): Promise<Material | null> {
     const parentId = objectId(subjectId);
     const topicId = input.topicId === null ? null : objectId(input.topicId);
+    const scope = contestId === undefined ? {} : { contestId };
     if (
       !parentId ||
       (input.topicId !== null && topicId === null) ||
-      !(await this.subjects.findOne({ _id: parentId, userId }))
+      !(await this.subjects.findOne({ _id: parentId, userId, ...scope }))
     ) {
       return null;
     }
@@ -357,6 +421,7 @@ export class MongoContentStore implements ContentStore {
         _id: topicId,
         subjectId: parentId,
         userId,
+        ...scope,
       }))
     ) {
       return null;
@@ -366,6 +431,7 @@ export class MongoContentStore implements ContentStore {
     const document: MaterialDocument = {
       _id: new ObjectId(),
       userId,
+      ...scope,
       subjectId: parentId,
       topicId,
       title: input.title,
@@ -387,17 +453,20 @@ export class MongoContentStore implements ContentStore {
     subjectId: string,
     topicId: string,
     input: Omit<MaterialInput, "topicId">,
+    contestId?: string,
   ): Promise<Material | null> {
     const parentId = objectId(subjectId);
     const topicObjectId = objectId(topicId);
+    const scope = contestId === undefined ? {} : { contestId };
     if (
       !parentId ||
       !topicObjectId ||
-      !(await this.subjects.findOne({ _id: parentId, userId })) ||
+      !(await this.subjects.findOne({ _id: parentId, userId, ...scope })) ||
       !(await this.topics.findOne({
         _id: topicObjectId,
         subjectId: parentId,
         userId,
+        ...scope,
       }))
     ) {
       return null;
@@ -405,7 +474,13 @@ export class MongoContentStore implements ContentStore {
 
     const now = new Date();
     const result = await this.materials.findOneAndUpdate(
-      { userId, topicId: topicObjectId, url: input.url, origin: "web" },
+      {
+        userId,
+        topicId: topicObjectId,
+        url: input.url,
+        origin: "web",
+        ...scope,
+      },
       {
         $set: {
           title: input.title,
@@ -416,6 +491,7 @@ export class MongoContentStore implements ContentStore {
         $setOnInsert: {
           _id: new ObjectId(),
           userId,
+          ...scope,
           subjectId: parentId,
           topicId: topicObjectId,
           url: input.url,
@@ -434,16 +510,24 @@ export class MongoContentStore implements ContentStore {
     userId: string,
     materialId: string,
     input: MaterialInput,
+    contestId?: string,
   ): Promise<Material | null> {
     const id = objectId(materialId);
     if (!id) return null;
+    const scope = contestId === undefined ? {} : { contestId };
 
-    const current = await this.materials.findOne({ _id: id, userId });
+    const current = await this.materials.findOne({ _id: id, userId, ...scope });
     if (!current) return null;
 
     const topicId = input.topicId === null ? null : objectId(input.topicId);
     if (input.topicId !== null && topicId === null) return null;
-    if (!(await this.subjects.findOne({ _id: current.subjectId, userId }))) {
+    if (
+      !(await this.subjects.findOne({
+        _id: current.subjectId,
+        userId,
+        ...scope,
+      }))
+    ) {
       return null;
     }
     if (
@@ -452,13 +536,14 @@ export class MongoContentStore implements ContentStore {
         _id: topicId,
         subjectId: current.subjectId,
         userId,
+        ...scope,
       }))
     ) {
       return null;
     }
 
     const result = await this.materials.findOneAndUpdate(
-      { _id: id, userId },
+      { _id: id, userId, ...scope },
       {
         $set: {
           topicId,
@@ -477,10 +562,19 @@ export class MongoContentStore implements ContentStore {
     return result === null ? null : toMaterial(result);
   }
 
-  async deleteMaterial(userId: string, materialId: string): Promise<boolean> {
+  async deleteMaterial(
+    userId: string,
+    materialId: string,
+    contestId?: string,
+  ): Promise<boolean> {
     const id = objectId(materialId);
     if (!id) return false;
-    const result = await this.materials.deleteOne({ _id: id, userId });
+    const scope = contestId === undefined ? {} : { contestId };
+    const result = await this.materials.deleteOne({
+      _id: id,
+      userId,
+      ...scope,
+    });
     return result.deletedCount > 0;
   }
 }

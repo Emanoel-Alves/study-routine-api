@@ -37,6 +37,40 @@ O cadastro não é público: exige um `INVITE_CODE` de pelo menos 24 caracteres.
 
 `POST /api/auth/session` valida o cookie e emite um novo token bearer após recarregar a página. `POST /api/auth/logout` encerra o cookie; `GET /api/auth/me` exige um token bearer válido. Todas as rotas de conteúdo usam o identificador derivado do token em consultas e alterações; nunca confie em um identificador de usuário enviado pelo cliente.
 
+## Concursos
+
+`GET /api/contests`, `POST /api/contests`, `PATCH /api/contests/:contestId`,
+`DELETE /api/contests/:contestId` e `PATCH /api/contests/active` listam,
+criam, atualizam, removem e selecionam as áreas de estudo de cada conta.
+Cada concurso pode armazenar o prazo de inscrição e a data da prova. A conta
+precisa manter ao menos um concurso; excluir um deles também remove seu
+conteúdo, questões, planejamentos, revisões e sessões associadas.
+
+`POST /api/contests/:contestId/import-content` copia disciplinas, tópicos e
+materiais de outro concurso pertencente à mesma conta. A importação é
+idempotente e inicia os tópicos copiados como não iniciados.
+`POST /api/contests/:contestId/generate-matrix` encaminha o texto do programa
+para o worker configurado, que retorna uma prévia de disciplinas e tópicos sem
+salvá-los. O usuário revisa essa prévia antes de chamar a rota de importação.
+O worker usa Ollama local ou Gemini conforme sua configuração; com Gemini
+ativado, o texto pode ser processado pelo serviço do Google.
+`POST /api/contests/:contestId/import-matrix` importa uma matriz estruturada
+fornecida pelo cliente, e `POST /api/contests/:contestId/import-ufc-matrix`
+adiciona a matriz UFC pré-cadastrada. Os itens existentes não são duplicados.
+
+As rotas de conteúdo,
+planejamento, revisão e questões usam o concurso ativo; clientes autenticados
+podem enviar `X-Contest-Id` para selecionar explicitamente um concurso que
+pertença à conta. Um concurso de outra conta é rejeitado. Ao primeiro acesso,
+os registros legados são associados ao concurso inicial **UFC — Pré-edital**;
+essa migração não apaga conteúdo nem altera as respostas já registradas.
+
+Disciplinas, tópicos, materiais, flashcards, planos e questões ficam separados
+por concurso e continuam privados por conta. O catálogo de questões não é
+compartilhado entre usuários; respostas e tentativas nunca são expostas a outras
+contas. A matriz pré-cadastrada continua sendo específica para o estudo da UFC;
+outros concursos podem começar vazios e receber disciplinas e tópicos próprios.
+
 ## Conteúdo de estudo
 
 As rotas autenticadas de conteúdo permitem:
@@ -81,11 +115,11 @@ precisam permanecer ligados para usar esses recursos.
 
 ## Planejamentos
 
-`GET /api/planning/plans`, `POST /api/planning/plans` e `PATCH /api/planning/plans/:planId/activate` permitem listar, criar e selecionar perfis de planejamento. Cada perfil mantém nome, disponibilidade, data-alvo e ajustes manuais independentes; criar um perfil o ativa e usa os dias e minutos padrão. A primeira leitura converte as preferências legadas da conta para o perfil `default` sem apagá-las, e os ajustes antigos desse perfil continuam disponíveis. O conteúdo, o estado/progresso dos tópicos e o histórico de sessões permanecem compartilhados entre os perfis.
+`GET /api/planning/plans`, `POST /api/planning/plans` e `PATCH /api/planning/plans/:planId/activate` permitem listar, criar e selecionar perfis dentro do concurso ativo. Cada perfil mantém nome, disponibilidade, data-alvo, ajustes manuais e sessões independentes; criar um perfil o ativa e usa os dias e minutos padrão. Conteúdo e estado/progresso dos tópicos são compartilhados entre perfis do mesmo concurso, mas não entre concursos. A primeira leitura converte as preferências legadas da conta para o perfil `default` do concurso inicial sem apagá-las, e os ajustes antigos desse perfil continuam disponíveis.
 
 ## Banco de questões
 
-`GET /api/questions`, `POST /api/questions`, `PATCH /api/questions/:questionId` e `DELETE /api/questions/:questionId` mantêm questões vinculadas a tópicos da conta autenticada. Cada registro guarda enunciado, alternativas, índice do gabarito, explicação, banca, concurso, cargo, ano, número, fonte e situação (`active`, `annulled` ou `outdated`). Questões com fonte externa exigem uma URL HTTP(S); as geradas pelo assistente usam a fonte `Gerada pela IA` sem link. `POST /api/questions/:questionId/attempts` registra a alternativa escolhida, se estava correta e a data da resposta, preservando o histórico para futuras análises de desempenho. Remover uma disciplina ou tópico remove também as questões associadas.
+`GET /api/questions`, `POST /api/questions`, `PATCH /api/questions/:questionId` e `DELETE /api/questions/:questionId` mantêm questões vinculadas a tópicos da conta e do concurso ativos. Cada registro guarda enunciado, alternativas, índice do gabarito, explicação, banca, concurso, cargo, ano, número, fonte e situação (`active`, `annulled` ou `outdated`). Questões com fonte externa exigem uma URL HTTP(S); as geradas pelo assistente usam a fonte `Gerada pela IA` sem link. `POST /api/questions/:questionId/attempts` registra a alternativa escolhida, se estava correta e a data da resposta, preservando o histórico para futuras análises de desempenho. Remover uma disciplina ou tópico remove também as questões associadas.
 
 O armazenamento não importa conteúdo de plataformas externas. Cadastre questões cujo uso seja autorizado ou resumos próprios e preserve o link para a fonte original; não automatize extração nem redistribua conteúdo protegido.
 

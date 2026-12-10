@@ -35,28 +35,40 @@ export interface PlanOverride {
 }
 
 export interface PlanningStore {
-  listPlans(userId: string): Promise<StudyPlan[]>;
+  listPlans(userId: string, contestId?: string): Promise<StudyPlan[]>;
   createPlan(
     userId: string,
     name: string,
     selectedTopicIds?: string[],
+    contestId?: string,
   ): Promise<StudyPlan>;
-  activatePlan(userId: string, planId: string): Promise<StudyPlan | null>;
+  activatePlan(
+    userId: string,
+    planId: string,
+    contestId?: string,
+  ): Promise<StudyPlan | null>;
   deletePlan(
     userId: string,
     planId: string,
+    contestId?: string,
   ): Promise<"deleted" | "not_found" | "default_plan" | "last_plan">;
-  getActivePlan(userId: string): Promise<StudyPlan>;
+  getActivePlan(userId: string, contestId?: string): Promise<StudyPlan>;
   saveSelectedTopics(
     userId: string,
     planId: string,
     topicIds: string[],
+    contestId?: string,
   ): Promise<string[]>;
-  getPreferences(userId: string, planId: string): Promise<StudyPreferences>;
+  getPreferences(
+    userId: string,
+    planId: string,
+    contestId?: string,
+  ): Promise<StudyPreferences>;
   savePreferences(
     userId: string,
     planId: string,
     preferences: StudyPreferences,
+    contestId?: string,
   ): Promise<StudyPreferences>;
   createSession(
     userId: string,
@@ -84,6 +96,7 @@ export interface PlanningStore {
     userId: string,
     planId: string,
     weekStart: string,
+    contestId?: string,
   ): Promise<PlanOverride[]>;
   savePlanOverride(
     userId: string,
@@ -91,12 +104,14 @@ export interface PlanningStore {
     topicId: string,
     weekStart: string,
     plannedDate: string,
+    contestId?: string,
   ): Promise<PlanOverride>;
   deletePlanOverride(
     userId: string,
     planId: string,
     topicId: string,
     weekStart: string,
+    contestId?: string,
   ): Promise<boolean>;
 }
 
@@ -112,6 +127,7 @@ interface StudyPlanDocument {
   _id: string;
   userId: string;
   planId: string;
+  contestId?: string;
   name: string;
   studyDays: number[];
   minutesPerDay: number;
@@ -125,6 +141,7 @@ interface StudyPlanDocument {
 interface StudyPlanStateDocument {
   _id: string;
   userId: string;
+  contestId?: string;
   activePlanId: string;
   updatedAt: Date;
 }
@@ -145,6 +162,7 @@ interface StudySessionDocument {
 interface PlanOverrideDocument {
   _id: ObjectId;
   userId: string;
+  contestId?: string;
   topicId: string;
   weekStart: string;
   plannedDate: string;
@@ -189,9 +207,9 @@ export class MongoPlanningStore implements PlanningStore {
     await Promise.all([
       this.sessions.createIndex({ userId: 1, date: -1 }),
       this.sessions.createIndex({ userId: 1, topicId: 1, date: -1 }),
-      this.plans.createIndex({ userId: 1, createdAt: 1 }),
+      this.plans.createIndex({ userId: 1, contestId: 1, createdAt: 1 }),
       this.studyPlanOverrides.createIndex(
-        { userId: 1, planId: 1, topicId: 1, weekStart: 1 },
+        { userId: 1, contestId: 1, planId: 1, topicId: 1, weekStart: 1 },
         { unique: true },
       ),
       this.planOverrides.createIndex(
@@ -201,18 +219,28 @@ export class MongoPlanningStore implements PlanningStore {
     ]);
   }
 
-  async listPlans(userId: string): Promise<StudyPlan[]> {
+  async listPlans(userId: string, contestId?: string): Promise<StudyPlan[]> {
+    const scope = contestId === undefined ? {} : { contestId };
     let documents = await this.plans
-      .find({ userId })
+      .find({ userId, ...scope })
       .sort({ createdAt: 1 })
       .toArray();
     if (documents.length === 0) {
-      const legacy = await this.preferences.findOne({ _id: userId });
+      const isLegacyContest =
+        contestId === undefined || contestId === `${userId}:default`;
+      const legacy = isLegacyContest
+        ? await this.preferences.findOne({ _id: userId })
+        : null;
       const now = new Date();
+      const planId = isLegacyContest ? "default" : new ObjectId().toHexString();
       const plan: StudyPlanDocument = {
-        _id: `${userId}:default`,
+        _id:
+          isLegacyContest || contestId === undefined
+            ? `${userId}:default`
+            : `${userId}:${contestId}:${planId}`,
         userId,
-        planId: "default",
+        ...(contestId === undefined ? {} : { contestId }),
+        planId,
         name: "Meu planejamento",
         ...legacyPreferences(legacy),
         selectedTopicIds: null,
@@ -226,14 +254,17 @@ export class MongoPlanningStore implements PlanningStore {
         { upsert: true },
       );
       documents = await this.plans
-        .find({ userId })
+        .find({ userId, ...scope })
         .sort({ createdAt: 1 })
         .toArray();
     }
+    const stateId = planningStateId(userId, contestId);
     const state = await ensureActivePlanState(
       userId,
       documents,
       this.planStates,
+      stateId,
+      contestId,
     );
     return documents.map((document) =>
       toStudyPlan({
@@ -247,12 +278,18 @@ export class MongoPlanningStore implements PlanningStore {
     userId: string,
     name: string,
     selectedTopicIds: string[] = [],
+    contestId?: string,
   ): Promise<StudyPlan> {
     const now = new Date();
     const planId = new ObjectId().toHexString();
+    const stateId = planningStateId(userId, contestId);
     const document: StudyPlanDocument = {
-      _id: `${userId}:${planId}`,
+      _id:
+        contestId === undefined
+          ? `${userId}:${planId}`
+          : `${userId}:${contestId}:${planId}`,
       userId,
+      ...(contestId === undefined ? {} : { contestId }),
       planId,
       name,
       ...DEFAULT_PREFERENCES,
@@ -261,13 +298,18 @@ export class MongoPlanningStore implements PlanningStore {
       createdAt: now,
       updatedAt: now,
     };
-    await this.listPlans(userId);
+    await this.listPlans(userId, contestId);
     document.active = true;
     await this.plans.insertOne(document);
     await this.planStates.updateOne(
-      { _id: userId },
+      { _id: stateId },
       {
-        $set: { userId, activePlanId: planId, updatedAt: now },
+        $set: {
+          userId,
+          ...(contestId === undefined ? {} : { contestId }),
+          activePlanId: planId,
+          updatedAt: now,
+        },
       },
       { upsert: true },
     );
@@ -277,14 +319,18 @@ export class MongoPlanningStore implements PlanningStore {
   async activatePlan(
     userId: string,
     planId: string,
+    contestId?: string,
   ): Promise<StudyPlan | null> {
-    const selected = await this.plans.findOne({ userId, planId });
+    const scope = contestId === undefined ? {} : { contestId };
+    const selected = await this.plans.findOne({ userId, planId, ...scope });
     if (!selected) return null;
+    const stateId = planningStateId(userId, contestId);
     await this.planStates.updateOne(
-      { _id: userId },
+      { _id: stateId },
       {
         $set: {
           userId,
+          ...(contestId === undefined ? {} : { contestId }),
           activePlanId: planId,
           updatedAt: new Date(),
         },
@@ -297,21 +343,30 @@ export class MongoPlanningStore implements PlanningStore {
   async deletePlan(
     userId: string,
     planId: string,
+    contestId?: string,
   ): Promise<"deleted" | "not_found" | "default_plan" | "last_plan"> {
-    if (planId === "default") return "default_plan";
+    const isLegacyContest =
+      contestId === undefined || contestId === `${userId}:default`;
+    if (planId === "default" && isLegacyContest) return "default_plan";
+    const scope = contestId === undefined ? {} : { contestId };
     const documents = await this.plans
-      .find({ userId })
+      .find({ userId, ...scope })
       .sort({ createdAt: -1 })
       .toArray();
     const selected = documents.find((document) => document.planId === planId);
     if (!selected) return "not_found";
     if (documents.length <= 1) return "last_plan";
 
-    const result = await this.plans.deleteOne({ userId, planId });
+    const result = await this.plans.deleteOne({ userId, planId, ...scope });
     if (result.deletedCount === 0) return "not_found";
 
-    await this.studyPlanOverrides.deleteMany({ userId, planId });
-    const state = await this.planStates.findOne({ _id: userId });
+    await this.studyPlanOverrides.deleteMany({
+      userId,
+      planId,
+      ...(contestId === undefined ? {} : { contestId }),
+    });
+    const stateId = planningStateId(userId, contestId);
+    const state = await this.planStates.findOne({ _id: stateId });
     if (state?.activePlanId === planId) {
       const replacement = documents.find(
         (document) => document.planId !== planId,
@@ -319,7 +374,7 @@ export class MongoPlanningStore implements PlanningStore {
       if (!replacement)
         throw new Error("Não foi possível encontrar outro planejamento.");
       await this.planStates.updateOne(
-        { _id: userId },
+        { _id: stateId },
         {
           $set: {
             userId,
@@ -333,13 +388,13 @@ export class MongoPlanningStore implements PlanningStore {
     return "deleted";
   }
 
-  async getActivePlan(userId: string): Promise<StudyPlan> {
-    const plans = await this.listPlans(userId);
+  async getActivePlan(userId: string, contestId?: string): Promise<StudyPlan> {
+    const plans = await this.listPlans(userId, contestId);
     const active = plans.find((plan) => plan.active);
     if (active) return active;
     const fallback = plans[0];
     if (!fallback) throw new Error("Não foi possível carregar o planejamento.");
-    const activated = await this.activatePlan(userId, fallback.id);
+    const activated = await this.activatePlan(userId, fallback.id, contestId);
     if (!activated) throw new Error("Não foi possível ativar o planejamento.");
     return activated;
   }
@@ -348,9 +403,11 @@ export class MongoPlanningStore implements PlanningStore {
     userId: string,
     planId: string,
     topicIds: string[],
+    contestId?: string,
   ): Promise<string[]> {
+    const scope = contestId === undefined ? {} : { contestId };
     const result = await this.plans.updateOne(
-      { userId, planId },
+      { userId, planId, ...scope },
       { $set: { selectedTopicIds: [...topicIds], updatedAt: new Date() } },
     );
     if (result.matchedCount === 0)
@@ -361,8 +418,10 @@ export class MongoPlanningStore implements PlanningStore {
   async getPreferences(
     userId: string,
     planId: string,
+    contestId?: string,
   ): Promise<StudyPreferences> {
-    const document = await this.plans.findOne({ userId, planId });
+    const scope = contestId === undefined ? {} : { contestId };
+    const document = await this.plans.findOne({ userId, planId, ...scope });
     if (!document) throw new Error("Planejamento não encontrado.");
     return {
       studyDays: document.studyDays,
@@ -375,9 +434,11 @@ export class MongoPlanningStore implements PlanningStore {
     userId: string,
     planId: string,
     preferences: StudyPreferences,
+    contestId?: string,
   ): Promise<StudyPreferences> {
+    const scope = contestId === undefined ? {} : { contestId };
     const result = await this.plans.updateOne(
-      { userId, planId },
+      { userId, planId, ...scope },
       { $set: { ...preferences, updatedAt: new Date() } },
     );
     if (result.matchedCount === 0)
@@ -467,14 +528,23 @@ export class MongoPlanningStore implements PlanningStore {
     userId: string,
     planId: string,
     weekStart: string,
+    contestId?: string,
   ): Promise<PlanOverride[]> {
     const documents = await this.studyPlanOverrides
-      .find({ userId, planId, weekStart })
+      .find({
+        userId,
+        planId,
+        weekStart,
+        ...(contestId === undefined ? {} : { contestId }),
+      })
       .toArray();
     const byTopic = new Map(
       documents.map((document) => [document.topicId, document]),
     );
-    if (planId === "default") {
+    if (
+      planId === "default" &&
+      (contestId === undefined || contestId === `${userId}:default`)
+    ) {
       const legacyDocuments = await this.planOverrides
         .find({ userId, weekStart })
         .toArray();
@@ -493,12 +563,22 @@ export class MongoPlanningStore implements PlanningStore {
     topicId: string,
     weekStart: string,
     plannedDate: string,
+    contestId?: string,
   ): Promise<PlanOverride> {
     const document = await this.studyPlanOverrides.findOneAndUpdate(
-      { userId, planId, topicId, weekStart },
+      {
+        userId,
+        planId,
+        topicId,
+        weekStart,
+        ...(contestId === undefined ? {} : { contestId }),
+      },
       {
         $set: { plannedDate, updatedAt: new Date() },
-        $setOnInsert: { _id: new ObjectId() },
+        $setOnInsert: {
+          _id: new ObjectId(),
+          ...(contestId === undefined ? {} : { contestId }),
+        },
       },
       { upsert: true, returnDocument: "after" },
     );
@@ -512,14 +592,21 @@ export class MongoPlanningStore implements PlanningStore {
     planId: string,
     topicId: string,
     weekStart: string,
+    contestId?: string,
   ): Promise<boolean> {
     const result = await this.studyPlanOverrides.deleteOne({
       userId,
       planId,
       topicId,
       weekStart,
+      ...(contestId === undefined ? {} : { contestId }),
     });
-    if (planId !== "default") return false;
+    if (
+      planId !== "default" ||
+      (contestId !== undefined && contestId !== `${userId}:default`)
+    ) {
+      return result.deletedCount > 0;
+    }
     const legacyResult = await this.planOverrides.deleteOne({
       userId,
       topicId,
@@ -533,28 +620,42 @@ async function ensureActivePlanState(
   userId: string,
   plans: StudyPlanDocument[],
   stateCollection: Collection<StudyPlanStateDocument>,
+  stateId: string,
+  contestId?: string,
 ): Promise<StudyPlanStateDocument> {
-  const existing = await stateCollection.findOne({ _id: userId });
-  if (existing) return existing;
+  const existing = await stateCollection.findOne({ _id: stateId });
+  if (existing && plans.some((plan) => plan.planId === existing.activePlanId)) {
+    return existing;
+  }
   const activePlanId =
-    plans.find((plan) => plan.active)?.planId ?? plans[0]?.planId;
+    plans.find((plan) => plan.planId === existing?.activePlanId)?.planId ??
+    plans.find((plan) => plan.active)?.planId ??
+    plans[0]?.planId;
   if (!activePlanId) throw new Error("Nenhum planejamento foi encontrado.");
   const now = new Date();
   await stateCollection.updateOne(
-    { _id: userId },
+    { _id: stateId },
     {
-      $setOnInsert: {
-        _id: userId,
+      $set: {
         userId,
+        ...(contestId === undefined ? {} : { contestId }),
         activePlanId,
         updatedAt: now,
       },
+      $setOnInsert: { _id: stateId },
     },
     { upsert: true },
   );
-  const state = await stateCollection.findOne({ _id: userId });
+  const state = await stateCollection.findOne({ _id: stateId });
   if (!state) throw new Error("Não foi possível carregar o plano ativo.");
   return state;
+}
+
+function planningStateId(userId: string, contestId?: string): string {
+  if (contestId === undefined || contestId === `${userId}:default`) {
+    return userId;
+  }
+  return `${userId}:${contestId}`;
 }
 
 function legacyPreferences(

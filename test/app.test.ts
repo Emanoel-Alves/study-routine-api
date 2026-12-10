@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { buildApp } from "../src/app.ts";
+import type {
+  Contest,
+  ContestList,
+  ContestStore,
+  ContestUpdate,
+} from "../src/contests.ts";
 import { LocalRagClient } from "../src/local-rag-client.ts";
 import { MemoryContentStore } from "./memory-content-store.ts";
 import { MemoryPlanningStore } from "./memory-planning-store.ts";
@@ -42,6 +48,114 @@ const users = new MemoryUserStore();
 const content = new MemoryContentStore();
 const planning = new MemoryPlanningStore();
 const questionStore = new MemoryQuestionStore();
+class MemoryContestStore implements ContestStore {
+  private readonly contestsByUser = new Map<string, Contest[]>();
+  private readonly activeByUser = new Map<string, string>();
+
+  async listForUser(userId: string): Promise<ContestList> {
+    let contests = this.contestsByUser.get(userId);
+    if (!contests) {
+      contests = [
+        {
+          id: `${userId}:default`,
+          name: "UFC — Pré-edital",
+          createdAt: new Date(),
+          registrationDeadline: null,
+          examDate: null,
+        },
+      ];
+      this.contestsByUser.set(userId, contests);
+    }
+    const activeContestId =
+      this.activeByUser.get(userId) ?? contests[0]?.id ?? "";
+    return { contests: [...contests], activeContestId };
+  }
+
+  async createForUser(userId: string, name: string): Promise<Contest | null> {
+    const result = await this.listForUser(userId);
+    if (
+      result.contests.some(
+        (contest) => contest.name.toLowerCase() === name.toLowerCase(),
+      )
+    ) {
+      return null;
+    }
+    const contest = {
+      id: `contest-${result.contests.length}`,
+      name,
+      createdAt: new Date(),
+      registrationDeadline: null,
+      examDate: null,
+    };
+    this.contestsByUser.set(userId, [...result.contests, contest]);
+    this.activeByUser.set(userId, contest.id);
+    return contest;
+  }
+
+  async updateForUser(
+    userId: string,
+    contestId: string,
+    input: ContestUpdate,
+  ): Promise<Contest | null> {
+    const contests = (await this.listForUser(userId)).contests;
+    const contest = contests.find((item) => item.id === contestId);
+    if (!contest) return null;
+    if (
+      input.name !== undefined &&
+      contests.some(
+        (item) =>
+          item.id !== contestId &&
+          item.name.toLowerCase() === input.name?.trim().toLowerCase(),
+      )
+    ) {
+      return null;
+    }
+    if (input.name !== undefined) contest.name = input.name.trim();
+    if (input.registrationDeadline !== undefined) {
+      contest.registrationDeadline = input.registrationDeadline;
+    }
+    if (input.examDate !== undefined) contest.examDate = input.examDate;
+    return contest;
+  }
+
+  async deleteForUser(
+    userId: string,
+    contestId: string,
+  ): Promise<"deleted" | "not-found" | "last-contest"> {
+    const contests = (await this.listForUser(userId)).contests;
+    const index = contests.findIndex((contest) => contest.id === contestId);
+    if (index < 0) return "not-found";
+    if (contests.length <= 1) return "last-contest";
+    contests.splice(index, 1);
+    this.contestsByUser.set(userId, contests);
+    if (this.activeByUser.get(userId) === contestId) {
+      this.activeByUser.set(userId, contests[0]!.id);
+    }
+    return "deleted";
+  }
+
+  async activateForUser(
+    userId: string,
+    contestId: string,
+  ): Promise<Contest | null> {
+    const result = await this.listForUser(userId);
+    const contest = result.contests.find((item) => item.id === contestId);
+    if (contest) this.activeByUser.set(userId, contest.id);
+    return contest ?? null;
+  }
+
+  async getContestId(userId: string, requestedId?: string): Promise<string> {
+    const result = await this.listForUser(userId);
+    const id = requestedId || result.activeContestId;
+    if (!result.contests.some((contest) => contest.id === id)) {
+      throw Object.assign(new Error("Concurso não autorizado."), {
+        statusCode: 403,
+      });
+    }
+    return id;
+  }
+}
+const contests = new MemoryContestStore();
 const localRagRequests: { path: string; body: Record<string, unknown> }[] = [];
 const generatedQuestions = [
   {
@@ -167,63 +281,80 @@ const localRagClient = new LocalRagClient(
     }
 
     const result =
-      path === "/search"
+      path === "/matrix/generate"
         ? {
-            sources: body.query.includes("sem link")
-              ? [{ title: "Fonte sem link", url: "", text: "Trecho." }]
-              : [
+            model: "qwen3:8b",
+            subjects: [
+              {
+                name: "Direito Administrativo",
+                description: "Programa do edital.",
+                topics: [
                   {
-                    title: "Introdução ao RAG",
-                    url: "https://example.com/rag",
-                    text: "RAG combina recuperação de contexto e geração.",
+                    name: "Atos administrativos",
+                    description: "Elementos e atributos.",
+                    estimatedMinutes: 30,
                   },
                 ],
+              },
+            ],
           }
-        : path === "/index"
+        : path === "/search"
           ? {
-              indexedChunks: 2,
-              skippedMaterials: 0,
-              failedMaterials: [],
+              sources: body.query.includes("sem link")
+                ? [{ title: "Fonte sem link", url: "", text: "Trecho." }]
+                : [
+                    {
+                      title: "Introdução ao RAG",
+                      url: "https://example.com/rag",
+                      text: "RAG combina recuperação de contexto e geração.",
+                    },
+                  ],
             }
-          : path === "/chat"
+          : path === "/index"
             ? {
-                answer: "RAG recupera fontes antes de gerar a resposta.",
-                model: "gemini-3.8-flash",
-                sources: [
-                  {
-                    title: "Introdução ao RAG",
-                    url: "https://example.com/rag",
-                    text: "",
-                  },
-                ],
+                indexedChunks: 2,
+                skippedMaterials: 0,
+                failedMaterials: [],
               }
-            : body.mode === "questions"
+            : path === "/chat"
               ? {
-                  questions: generatedQuestions,
-                  sources: [],
+                  answer: "RAG recupera fontes antes de gerar a resposta.",
                   model: "gemini-3.8-flash",
+                  sources: [
+                    {
+                      title: "Introdução ao RAG",
+                      url: "https://example.com/rag",
+                      text: "",
+                    },
+                  ],
                 }
-              : body.mode === "mindmap"
+              : body.mode === "questions"
                 ? {
-                    mermaidCode: "mindmap\n  root((RAG))\n    Contexto",
+                    questions: generatedQuestions,
                     sources: [],
                     model: "gemini-3.8-flash",
                   }
-                : {
-                    cards: [
-                      {
-                        question: "O que é RAG?",
-                        answer: "Geração aumentada por recuperação.",
+                : body.mode === "mindmap"
+                  ? {
+                      mermaidCode: "mindmap\n  root((RAG))\n    Contexto",
+                      sources: [],
+                      model: "gemini-3.8-flash",
+                    }
+                  : {
+                      cards: [
+                        {
+                          question: "O que é RAG?",
+                          answer: "Geração aumentada por recuperação.",
+                        },
+                      ],
+                      sources: [],
+                      usage: {
+                        promptTokens: 32,
+                        outputTokens: 18,
+                        totalTokens: 50,
                       },
-                    ],
-                    sources: [],
-                    usage: {
-                      promptTokens: 32,
-                      outputTokens: 18,
-                      totalTokens: 50,
-                    },
-                    model: "gemini-3.8-flash",
-                  };
+                      model: "gemini-3.8-flash",
+                    };
     return new Response(JSON.stringify(result), {
       status: 200,
       headers: { "content-type": "application/json" },
@@ -250,6 +381,7 @@ const contentApp = await buildApp({
   contentStore: content,
   planningStore: planning,
   questionStore,
+  contestStore: contests,
   localRagClient,
 });
 
@@ -287,7 +419,8 @@ describe("API fundamentals", () => {
       headers: {
         origin: webOrigin,
         "access-control-request-method": "PATCH",
-        "access-control-request-headers": "authorization,content-type",
+        "access-control-request-headers":
+          "authorization,content-type,x-contest-id",
       },
     });
 
@@ -301,6 +434,10 @@ describe("API fundamentals", () => {
     assert.match(
       response.headers["access-control-allow-headers"] ?? "",
       /authorization/i,
+    );
+    assert.match(
+      response.headers["access-control-allow-headers"] ?? "",
+      /x-contest-id/i,
     );
   });
 
@@ -569,6 +706,291 @@ describe("study content API", () => {
     assert.equal(response.statusCode, 201);
     return response.json<{ accessToken: string }>().accessToken;
   }
+
+  it("creates and activates per-user contests and scopes API requests", async () => {
+    const token = await register("contest-owner@example.com");
+    const headers = { authorization: `Bearer ${token}` };
+    const initial = await contentApp.inject({
+      method: "GET",
+      url: "/api/contests",
+      headers,
+    });
+
+    assert.equal(initial.statusCode, 200);
+    const initialList = initial.json<ContestList>();
+    assert.equal(initialList.contests.length, 1);
+    assert.equal(initialList.contests[0]?.name, "UFC — Pré-edital");
+    assert.equal(initialList.activeContestId, initialList.contests[0]?.id);
+
+    const created = await contentApp.inject({
+      method: "POST",
+      url: "/api/contests",
+      headers,
+      payload: { name: "Edital UFC" },
+    });
+    assert.equal(created.statusCode, 201);
+    const contest = created.json<Contest>();
+    const activeAfterCreation = await contentApp.inject({
+      method: "GET",
+      url: "/api/contests",
+      headers,
+    });
+    assert.equal(
+      activeAfterCreation.json<ContestList>().activeContestId,
+      contest.id,
+    );
+    const duplicate = await contentApp.inject({
+      method: "POST",
+      url: "/api/contests",
+      headers,
+      payload: { name: " edital ufc " },
+    });
+    assert.equal(duplicate.statusCode, 409);
+
+    const activateDefault = await contentApp.inject({
+      method: "PATCH",
+      url: "/api/contests/active",
+      headers,
+      payload: { contestId: initialList.activeContestId },
+    });
+    assert.equal(activateDefault.statusCode, 200);
+    assert.equal(
+      activateDefault.json<{ activeContestId: string }>().activeContestId,
+      initialList.activeContestId,
+    );
+
+    const selectedContent = await contentApp.inject({
+      method: "GET",
+      url: "/api/content",
+      headers: { ...headers, "x-contest-id": contest.id },
+    });
+    assert.equal(selectedContent.statusCode, 200);
+    assert.equal(content.listedContestIds.at(-1), contest.id);
+
+    const otherToken = await register("another-contest-owner@example.com");
+    const otherContests = await contentApp.inject({
+      method: "GET",
+      url: "/api/contests",
+      headers: { authorization: `Bearer ${otherToken}` },
+    });
+    const foreignContestId = otherContests.json<ContestList>().activeContestId;
+    const invalidSelection = await contentApp.inject({
+      method: "GET",
+      url: "/api/content",
+      headers: { ...headers, "x-contest-id": foreignContestId },
+    });
+    assert.equal(invalidSelection.statusCode, 403);
+    const foreignUpdate = await contentApp.inject({
+      method: "PATCH",
+      url: `/api/contests/${foreignContestId}`,
+      headers,
+      payload: { name: "Concurso de outra conta" },
+    });
+    assert.equal(foreignUpdate.statusCode, 409);
+    const foreignDelete = await contentApp.inject({
+      method: "DELETE",
+      url: `/api/contests/${foreignContestId}`,
+      headers,
+    });
+    assert.equal(foreignDelete.statusCode, 404);
+  });
+
+  it("updates contest deadlines and protects the final contest from deletion", async () => {
+    const token = await register("contest-management@example.com");
+    const headers = { authorization: `Bearer ${token}` };
+    const initial = await contentApp.inject({
+      method: "GET",
+      url: "/api/contests",
+      headers,
+    });
+    const defaultContest = initial.json<ContestList>().contests[0]!;
+    const created = await contentApp.inject({
+      method: "POST",
+      url: "/api/contests",
+      headers,
+      payload: { name: "Edital de exemplo" },
+    });
+    const contest = created.json<Contest>();
+
+    const updated = await contentApp.inject({
+      method: "PATCH",
+      url: `/api/contests/${contest.id}`,
+      headers,
+      payload: {
+        name: "Edital UFC 2026",
+        registrationDeadline: "2026-03-12",
+        examDate: "2026-04-19",
+      },
+    });
+    assert.equal(updated.statusCode, 200);
+    assert.deepEqual(
+      {
+        name: updated.json<Contest>().name,
+        registrationDeadline: updated.json<Contest>().registrationDeadline,
+        examDate: updated.json<Contest>().examDate,
+      },
+      {
+        name: "Edital UFC 2026",
+        registrationDeadline: "2026-03-12",
+        examDate: "2026-04-19",
+      },
+    );
+
+    const invalidDate = await contentApp.inject({
+      method: "PATCH",
+      url: `/api/contests/${contest.id}`,
+      headers,
+      payload: { examDate: "2026-02-31" },
+    });
+    assert.equal(invalidDate.statusCode, 400);
+
+    const removed = await contentApp.inject({
+      method: "DELETE",
+      url: `/api/contests/${defaultContest.id}`,
+      headers,
+    });
+    assert.equal(removed.statusCode, 200);
+    const remaining = await contentApp.inject({
+      method: "GET",
+      url: "/api/contests",
+      headers,
+    });
+    assert.deepEqual(
+      remaining.json<ContestList>().contests.map((item) => item.id),
+      [contest.id],
+    );
+
+    const lastContest = await contentApp.inject({
+      method: "DELETE",
+      url: `/api/contests/${contest.id}`,
+      headers,
+    });
+    assert.equal(lastContest.statusCode, 409);
+  });
+
+  it("imports a custom matrix and copies content without creating duplicates", async () => {
+    const token = await register("contest-import@example.com");
+    const headers = { authorization: `Bearer ${token}` };
+    const initial = await contentApp.inject({
+      method: "GET",
+      url: "/api/contests",
+      headers,
+    });
+    const sourceContestId = initial.json<ContestList>().activeContestId;
+    const created = await contentApp.inject({
+      method: "POST",
+      url: "/api/contests",
+      headers,
+      payload: { name: "Concurso de destino" },
+    });
+    const targetContestId = created.json<Contest>().id;
+
+    const generated = await contentApp.inject({
+      method: "POST",
+      url: `/api/contests/${sourceContestId}/generate-matrix`,
+      headers,
+      payload: {
+        syllabus:
+          "Conteúdo programático completo do edital para Direito Administrativo.",
+      },
+    });
+    assert.equal(generated.statusCode, 200);
+    assert.equal(generated.json<{ model: string }>().model, "qwen3:8b");
+    assert.deepEqual(localRagRequests.at(-1), {
+      path: "/matrix/generate",
+      body: {
+        syllabus:
+          "Conteúdo programático completo do edital para Direito Administrativo.",
+      },
+    });
+
+    const matrix = {
+      subjects: [
+        {
+          name: "Direito Administrativo",
+          description: "Programa do edital.",
+          topics: [
+            {
+              name: "Atos administrativos",
+              description: "Elementos e atributos.",
+              estimatedMinutes: 45,
+            },
+          ],
+        },
+      ],
+    };
+    const imported = await contentApp.inject({
+      method: "POST",
+      url: `/api/contests/${sourceContestId}/import-matrix`,
+      headers,
+      payload: matrix,
+    });
+    assert.equal(imported.statusCode, 200);
+    assert.equal(imported.json<{ topicsCreated: number }>().topicsCreated, 1);
+    const repeated = await contentApp.inject({
+      method: "POST",
+      url: `/api/contests/${sourceContestId}/import-matrix`,
+      headers,
+      payload: matrix,
+    });
+    assert.equal(repeated.json<{ topicsCreated: number }>().topicsCreated, 0);
+
+    const userResponse = await contentApp.inject({
+      method: "GET",
+      url: "/api/auth/me",
+      headers,
+    });
+    const userId = userResponse.json<{ user: { id: string } }>().user.id;
+    const sourceContent = await content.listContent(userId, sourceContestId);
+    const sourceSubject = sourceContent.subjects[0]!;
+    const sourceTopic = sourceContent.topics[0]!;
+    await content.createMaterial(
+      userId,
+      sourceSubject.id,
+      {
+        topicId: sourceTopic.id,
+        title: "Resumo dos atos",
+        type: "document",
+        url: "",
+        text: "Resumo de estudo.",
+        professor: "",
+        thumbnailUrl: "",
+      },
+      sourceContestId,
+    );
+
+    const copied = await contentApp.inject({
+      method: "POST",
+      url: `/api/contests/${targetContestId}/import-content`,
+      headers,
+      payload: { sourceContestId },
+    });
+    assert.equal(copied.statusCode, 200);
+    assert.deepEqual(copied.json(), {
+      subjectsCreated: 1,
+      topicsCreated: 1,
+      materialsCreated: 1,
+    });
+    const copiedAgain = await contentApp.inject({
+      method: "POST",
+      url: `/api/contests/${targetContestId}/import-content`,
+      headers,
+      payload: { sourceContestId },
+    });
+    assert.deepEqual(copiedAgain.json(), {
+      subjectsCreated: 0,
+      topicsCreated: 0,
+      materialsCreated: 0,
+    });
+    const targetContent = await content.listContent(userId, targetContestId);
+    assert.equal(targetContent.subjects.length, 1);
+    assert.equal(targetContent.topics.length, 1);
+    assert.equal(targetContent.materials.length, 1);
+    assert.equal(
+      targetContent.materials[0]?.topicId,
+      targetContent.topics[0]?.id,
+    );
+  });
 
   it("validates access, persists content, filters by owner, and cascades confirmed deletes", async () => {
     const unauthenticated = await contentApp.inject({

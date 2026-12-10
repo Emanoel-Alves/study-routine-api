@@ -94,9 +94,12 @@ estar ativos para indexar ou usar o assistente.
 - `POST /index`
 - `POST /chat`
 - `POST /generate`
+- `POST /matrix/generate`
 
 Essas rotas são para comunicação da API com o worker; o frontend nunca recebe
-o segredo. A busca salva até três links com trechos curtos (máximo de 500
+o segredo. A rota de matriz recebe o texto do programa do edital e devolve uma
+prévia estruturada de disciplinas e tópicos; ela não persiste conteúdo. A busca
+salva até três links com trechos curtos (máximo de 500
 caracteres) e não baixa páginas nessa etapa. A indexação usa esses trechos e os
 textos/anotações que o usuário já salvou nos materiais.
 O conteúdo é dividido em chunks com sobreposição, e o LanceDB filtra as
