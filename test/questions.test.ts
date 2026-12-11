@@ -3,7 +3,58 @@ import { describe, it } from "node:test";
 import {
   deduplicateGeneratedFlashcards,
   deduplicateGeneratedQuestions,
+  findGeneratedQuestionSource,
+  linkGeneratedQuestionCitations,
 } from "../src/questions.ts";
+
+describe("generated question citations", () => {
+  it("links numbered citations to their matching HTTP source", () => {
+    const explanation = linkGeneratedQuestionCitations(
+      "A análise está descrita em [2].",
+      [
+        { url: "https://example.com/first" },
+        { url: "https://example.com/second" },
+      ],
+    );
+
+    assert.equal(
+      explanation,
+      "A análise está descrita em [[2]](<https://example.com/second>).",
+    );
+  });
+
+  it("leaves citations without a valid source URL as plain text", () => {
+    const explanation = linkGeneratedQuestionCitations("Veja [1] e [2].", [
+      { url: "" },
+    ]);
+
+    assert.equal(explanation, "Veja [1] e [2].");
+  });
+
+  it("uses a cited source in the question source link", () => {
+    const source = findGeneratedQuestionSource("Baseado em [2].", [
+      { title: "Primeira fonte", url: "https://example.com/first" },
+      { title: "Segunda fonte", url: "https://example.com/second" },
+    ]);
+
+    assert.deepEqual(source, {
+      title: "Segunda fonte",
+      url: "https://example.com/second",
+    });
+  });
+
+  it("uses the top-ranked source when the explanation has no citation marker", () => {
+    const source = findGeneratedQuestionSource("Explicação sem referência.", [
+      { title: "Fonte mais relevante", url: "https://example.com/top" },
+      { title: "Outra fonte", url: "https://example.com/other" },
+    ]);
+
+    assert.deepEqual(source, {
+      title: "Fonte mais relevante",
+      url: "https://example.com/top",
+    });
+  });
+});
 
 describe("generated question deduplication", () => {
   it("filters a reworded duplicate of an existing question", () => {

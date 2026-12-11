@@ -23,6 +23,8 @@ import {
 import {
   deduplicateGeneratedFlashcards,
   deduplicateGeneratedQuestions,
+  findGeneratedQuestionSource,
+  linkGeneratedQuestionCitations,
   validQuestionStatuses,
 } from "./questions.ts";
 import type {
@@ -868,22 +870,33 @@ function parseLocalQuestions(value: unknown): {
 function generatedQuestionInputs(
   topicId: string,
   questions: ReturnType<typeof parseLocalQuestions>,
+  sources: readonly { title: string; url: string }[],
 ): StudyQuestionInput[] {
-  return questions.map((question) => ({
-    topicId,
-    ...question,
-    source: {
-      name: generatedQuestionSourceName,
-      url: "",
-      exam: "",
-      board: "",
-      role: "",
-      year: null,
-      number: "",
-    },
-    status: "active",
-    statusNote: "",
-  }));
+  return questions.map((question) => {
+    const citedSource = findGeneratedQuestionSource(
+      question.explanation,
+      sources,
+    );
+    return {
+      topicId,
+      ...question,
+      explanation: linkGeneratedQuestionCitations(
+        question.explanation,
+        sources,
+      ),
+      source: {
+        name: citedSource?.title ?? generatedQuestionSourceName,
+        url: citedSource?.url ?? "",
+        exam: "",
+        board: "",
+        role: "",
+        year: null,
+        number: "",
+      },
+      status: "active",
+      statusNote: "",
+    };
+  });
 }
 
 async function getExistingTopicQuestions(
@@ -903,11 +916,13 @@ async function createUniqueGeneratedQuestions(
   subjectId: string,
   topicId: string,
   value: unknown,
+  sources: readonly { title: string; url: string }[],
   contestId?: string,
 ): Promise<{ questions: StudyQuestion[]; duplicatesSkipped: number }> {
   const generated = generatedQuestionInputs(
     topicId,
     parseLocalQuestions(value),
+    sources,
   );
   const existing = await getExistingTopicQuestions(
     questionStore,
@@ -1980,6 +1995,7 @@ export async function buildApp(options: AppOptions) {
             topicContext.topic.subjectId,
             topicContext.topic.id,
             result.questions,
+            sources,
             await currentContestId(request),
           );
           return {
@@ -2221,6 +2237,7 @@ export async function buildApp(options: AppOptions) {
                 topicContext.topic.subjectId,
                 topicContext.topic.id,
                 result.questions,
+                sources,
                 await currentContestId(request),
               );
               send({

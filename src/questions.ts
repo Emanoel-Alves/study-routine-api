@@ -118,6 +118,35 @@ export function deduplicateGeneratedQuestions<T extends { statement: string }>(
   return uniqueQuestions;
 }
 
+export function linkGeneratedQuestionCitations(
+  explanation: string,
+  sources: readonly Pick<QuestionSource, "url">[],
+): string {
+  return explanation.replace(/\[(\d+)\]/g, (citation, number) => {
+    const source = sources[Number(number) - 1];
+    if (!source?.url || !validHttpUrl(source.url)) return citation;
+    return `[[${number}]](<${new URL(source.url).href}>)`;
+  });
+}
+
+export function findGeneratedQuestionSource(
+  explanation: string,
+  sources: readonly { title: string; url: string }[],
+): { title: string; url: string } | null {
+  const citedSourceIndexes = Array.from(
+    explanation.matchAll(/\[(\d+)\]/g),
+    (match) => Number(match[1]) - 1,
+  );
+  const citedSource = citedSourceIndexes
+    .map((index) => sources[index])
+    .find((source) => source?.url && validHttpUrl(source.url));
+  if (citedSource) return citedSource;
+
+  return (
+    sources.find((source) => source.url && validHttpUrl(source.url)) ?? null
+  );
+}
+
 export function deduplicateGeneratedFlashcards<T extends { question: string }>(
   candidates: T[],
   existingQuestions: readonly string[],
@@ -137,6 +166,15 @@ export function deduplicateGeneratedFlashcards<T extends { question: string }>(
     uniqueCards.push(candidate);
   }
   return uniqueCards;
+}
+
+function validHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 export interface QuestionStore {

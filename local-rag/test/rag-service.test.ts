@@ -773,6 +773,10 @@ describe("local RAG service", () => {
       /Gere preferencialmente 8 questões, sem parar em 3 quando o contexto permitir/,
     );
     assert.match(
+      service.chats[0]?.[0]?.content ?? "",
+      /Em cada explicação, cite pelo menos uma fonte do contexto com o número exato entre colchetes/,
+    );
+    assert.match(
       service.chats[0]?.[1]?.content ?? "",
       /não repita nem reformule nenhuma delas/,
     );
