@@ -141,6 +141,7 @@ export function findGeneratedQuestionSource(
     .map((index) => sources[index])
     .find((source) => source?.url && validHttpUrl(source.url));
   if (citedSource) return citedSource;
+  if (citedSourceIndexes.length > 0) return null;
 
   return (
     sources.find((source) => source.url && validHttpUrl(source.url)) ?? null

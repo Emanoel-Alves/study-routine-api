@@ -43,6 +43,15 @@ describe("generated question citations", () => {
     });
   });
 
+  it("does not link to an unrelated source when the cited source has no URL", () => {
+    const source = findGeneratedQuestionSource("Baseado em [2].", [
+      { title: "Primeira fonte", url: "https://example.com/first" },
+      { title: "Anotações anexadas", url: "" },
+    ]);
+
+    assert.equal(source, null);
+  });
+
   it("uses the top-ranked source when the explanation has no citation marker", () => {
     const source = findGeneratedQuestionSource("Explicação sem referência.", [
       { title: "Fonte mais relevante", url: "https://example.com/top" },
